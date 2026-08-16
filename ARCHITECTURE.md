@@ -10,6 +10,12 @@ screenshot plus a compacted UI hierarchy and acts through tool calls (tap,
 type, scroll, launch/stop an app, ...), until it calls `finish` with a
 pass/fail/inconclusive verdict for a free-form natural-language goal.
 
+A run can be a one-off (a bare goal, no project) or scoped to a persistent
+**Project** (`core/projects.py`): a long-term goal + app + standing
+instructions + credentials that many runs execute against over time, each one
+seeded with what previous sessions established (plan, notes, findings) so the
+mission accumulates instead of each session starting from zero.
+
 Android is implemented first (M1, "walking skeleton"). Everything above the
 driver layer (`core/`, `llm/`, `cli.py`) is platform-agnostic by design so iOS
 can be added later — see `src/visionagent/drivers/ios/README.md` for the
@@ -71,6 +77,11 @@ web/  ──┘        -> core/session.py   (AgentSession: the turn loop)
                             -> drivers/android/*                     (the only Android-specific code)
 ```
 
+`core/projects.py`'s `Project`/`ProjectStore` sit beside this chain rather than
+in it: `web/runs.py` (and, for the CLI, nothing yet) loads a `Project` and
+passes it into `prepare_android_run()` → `AgentSession`, which is the only
+consumer.
+
 **`drivers/android/adb.py`** is the safety boundary and the only file that
 shells out to `adb`. Every public method is one named, validated operation
 (`tap`, `swipe`, `text`, `launch`, `force_stop`, ...) — there is no
@@ -97,10 +108,14 @@ canvas/game surfaces with no hierarchy.
 `Tool.parameters` is a plain JSON-Schema dict, and `llm/gemini_live.py` is the
 only place that converts it into `types.FunctionDeclaration`
 (`parameters_json_schema=...`). A `ToolContext` (driver, current `UiTree`,
-shared `findings`/`finished` lists) is passed into every handler; `finish` and
-`report_finding` (`core/tools/control.py`) mutate those shared lists rather
-than returning a special value, since `AgentSession` needs to observe them
-after the Live loop ends regardless of how it ended.
+shared `findings`/`finished`/`notes`/`plan` lists) is passed into every
+handler; `finish`/`report_finding`/`remember`/`update_plan`
+(`core/tools/control.py`) mutate those shared lists rather than returning a
+special value, since `AgentSession` needs to observe them after the Live loop
+ends regardless of how it ended. `notes`/`plan` are the two tools a
+long-horizon mission uses to leave state for its *next* session — see
+`SessionResult.plan`/`.notes` in `core/session.py` and `RunRecord` in
+`core/projects.py` for where that state goes after the run ends.
 
 **`llm/gemini_live.py`** wraps `google.genai`'s async Live session. The
 non-obvious part: `GeminiLiveClient.run_turn()` drives one whole model
@@ -111,19 +126,32 @@ iteration that produced the `tool_call`, not after a new call to `receive()`.
 `on_tool_call` is a caller-supplied async callback so this file has no
 knowledge of `ToolRegistry` or `DeviceDriver`. It also owns reconnect: on
 `ConnectionClosed` it replays the sent-content history and re-anchors the
-model with the last known frame/hierarchy before resuming.
+model with the last known frame/hierarchy before resuming. `send_goal()`
+takes an optional `brief` (the project's mission/instructions/credentials/
+prior-session recap, rendered by `core/projects.py`'s `render_brief()`) and
+folds it into the same `Content` as the goal rather than sending it as a
+separate turn, so it's part of `_history` and survives a reconnect for free
+instead of needing its own re-anchor logic.
 
 **`core/session.py`**'s `AgentSession` is where the loop guards live:
-`max_turns` (counted in tool calls, not model turns, since one Live turn can
-contain many), a wall-clock `turn_timeout_s` via `asyncio.wait_for`, and
-no-progress detection (`_track_progress`) that hashes the post-action
-`UiTree` plus the exact tool name+args — repeating the identical action with
-an unchanged hierarchy warns the model after 3 repeats and force-aborts the
-run after 6. `AgentSession.__init__` accepts an optional pre-built `client`
-specifically so tests can inject a fake `GeminiLiveClient`-shaped object and
-exercise the whole loop (`_on_tool_call`, guards, outcome determination)
-without a real websocket — see `tests/unit/test_session.py`'s `ScriptedClient`
-for the pattern.
+`max_turns` (default 120, counted in tool calls, not model turns, since one
+Live turn can contain many), a wall-clock `turn_timeout_s` (default 1800s)
+via `asyncio.wait_for`, and no-progress detection (`_track_progress`) that
+hashes the post-action `UiTree` plus the exact tool name+args — repeating the
+identical action with an unchanged hierarchy warns the model after 3 repeats
+and force-aborts the run after 6. Both defaults went up (from 40/600) once
+sessions started being expected to make real progress on a mission in one
+sitting rather than finish a short goal. `AgentSession.__init__` accepts an
+optional pre-built `client` specifically so tests can inject a fake
+`GeminiLiveClient`-shaped object and exercise the whole loop (`_on_tool_call`,
+guards, outcome determination) without a real websocket — see
+`tests/unit/test_session.py`'s `ScriptedClient` for the pattern. It also
+accepts an optional `project: Project | None`; when set, `run()` sends
+`render_brief(project)` alongside the goal, and `_redact()` strips any
+argument value that exactly matches one of the project's credential values
+out of every `TraceEntry` before it's appended — the model still receives the
+real value over the Live connection, but it never reaches `run.json` or
+`report.html`.
 
 **`reporting/`** — `trace.py` writes `runs/<run_id>/run.json` (the
 machine-readable source of truth: every `TraceEntry` plus a relative path to
@@ -139,15 +167,27 @@ pre-launch, and `AgentSession` construction, returning a `PreparedRun`
 of duplicating that sequence — if you add a step here (e.g. a new pre-run
 check), both entrypoints get it for free.
 
+**`core/projects.py`** is the only persistence besides `reporting/trace.py`'s
+`runs/`: one JSON file per `Project` under `settings.projects_dir` (default
+`projects/`, gitignored — it can hold plaintext credentials). `ProjectStore`
+is plain CRUD plus `append_run_record()`, which caps `Project.memory` to the
+last 10 `RunRecord`s so `render_brief()`'s output stays bounded no matter how
+long a mission runs. `web/runs.py`'s `RunManager` is the only place that
+calls `append_run_record` — it does so after `TraceWriter.write()`, from
+`SessionResult.plan`/`.notes`/`.findings`/`.outcome`, so a project's memory
+only grows once a session has actually finished and been persisted.
+
 **`core/events.py`** defines `RunEvent`/`RunEventType`, the observability
 seam `AgentSession` emits through. `AgentSession.__init__` takes an optional
 `on_event: EventSink` (a sync, non-blocking callback) — `None` everywhere in
 the CLI path, so it's zero-cost there. Events fire at run start, each
 tool-call start/finish (finish carries the result + a base64 frame, same
 technique `reporting/html.py` uses for its own images), each `report_finding`
-call, and run end. `llm/gemini_live.py`'s `run_turn()` separately takes an
-`on_text_chunk` callback fired per `output_transcription` fragment, so live
-commentary doesn't wait for a whole turn to accumulate.
+call, each `update_plan` call (`PLAN_UPDATED`, carrying the full current
+plan — the frontend's `PlanPanel` just reads the latest one), and run end.
+`llm/gemini_live.py`'s `run_turn()` separately takes an `on_text_chunk`
+callback fired per `output_transcription` fragment, so live commentary
+doesn't wait for a whole turn to accumulate.
 
 **`web/`** is the FastAPI+WebSocket product surface (`visionagent-web`
 entrypoint). `runs.py`'s `RunManager` allows exactly one active run at a time
@@ -161,10 +201,26 @@ slow client can't block others or the run itself). `video.py`'s
 post-action screenshots — it polls `adb screencap` on a timer (~8-10fps,
 only while ≥1 client is watching) for the continuous device mirror; see the
 README's "Video pipeline" section for why this isn't true scrcpy streaming.
+`app.py` also exposes full CRUD over `core/projects.py`'s `ProjectStore`
+(`/api/projects`) and `GET /api/packages?serial=` (backed by `AdbClient.
+list_packages()`) for the frontend's app picker; `POST /api/runs` accepts an
+optional `project_id`, in which case `RunManager.start()` loads the `Project`
+and defaults the run's goal to `project.long_term_goal` if none is given.
+
 `web/frontend/` is a standalone Vite+React+TS project (`npm install`/`npm run
 dev`/`npm run build` inside it) — the Vite dev server proxies `/api` to the
 FastAPI backend (`vite.config.ts`); `npm run build`'s output is served
-directly by `visionagent-web` in production (no separate frontend process).
+directly by `visionagent-web` in production (no separate frontend process;
+`app.py` adds a 404→`index.html` fallback so client-side routes survive a
+hard refresh). It's a `react-router-dom` app: `/` is a marketing landing
+page, `/app` is the projects dashboard (also where a one-off, project-less
+"quick run" lives), `/app/projects/new` and `/app/projects/:id` create/edit a
+`Project` and show its `MemoryPanel`/run history, and `/app/runs/:id` is the
+live run view (`LiveScreen` + `Timeline`, both event-stream-driven via
+`useRunEvents`, plus `PlanPanel` reading the latest `plan_updated` event).
+Styling follows the Linear design tokens in `index.css` (`--canvas`,
+`--surface-1..4`, `--accent` as the sole chromatic color) rather than a
+component library — there isn't one in `package.json` by design.
 
 ## Conventions specific to this repo
 
@@ -186,3 +242,9 @@ directly by `visionagent-web` in production (no separate frontend process).
   Anything added to `core/`, `core/tools/`, `llm/`, or `cli.py` must not
   import from `drivers/android/*` directly, or the iOS driver won't be a
   drop-in later.
+- **A project's credential values reach the model, never disk.** They're
+  rendered into the goal brief (`render_brief()`) so the model can act on
+  them, but `AgentSession._redact()` strips exact matches out of every
+  `TraceEntry` before it's persisted. If you add another place tool args get
+  written out (a new report format, a log line, ...), redact there too —
+  don't assume `run.json`/`report.html` are the only leak paths.
