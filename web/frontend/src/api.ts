@@ -1,15 +1,30 @@
-import type { RunSummary } from "./types";
+import type { Credential, Project, RunDetail, RunSummary } from "./types";
 
 export interface StartRunRequest {
-  goal: string;
+  // Required unless project_id is given (the project's long_term_goal is
+  // used as the default -- see RunManager.start's effective_goal).
+  goal?: string | null;
   device?: string | null;
   app?: string | null;
   max_turns?: number | null;
+  project_id?: string | null;
 }
 
 export interface StartRunResponse {
   run_id: string;
 }
+
+export interface ProjectCreateRequest {
+  name: string;
+  long_term_goal: string;
+  app_package?: string;
+  instructions?: string;
+  credentials?: Credential[];
+  device_serial?: string | null;
+  max_turns?: number | null;
+}
+
+export type ProjectUpdateRequest = Partial<ProjectCreateRequest>;
 
 class ApiError extends Error {
   status: number;
@@ -29,6 +44,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const body = await response.json().catch(() => ({}));
     throw new ApiError(response.status, body.detail ?? response.statusText);
   }
+  if (response.status === 204) {
+    return undefined as T;
+  }
   return response.json() as Promise<T>;
 }
 
@@ -36,11 +54,15 @@ export function listDevices(): Promise<string[]> {
   return request("/api/devices");
 }
 
+export function listPackages(serial: string): Promise<string[]> {
+  return request(`/api/packages?serial=${encodeURIComponent(serial)}`);
+}
+
 export function listRuns(): Promise<RunSummary[]> {
   return request("/api/runs");
 }
 
-export function getRun(runId: string): Promise<Record<string, unknown>> {
+export function getRun(runId: string): Promise<RunDetail> {
   return request(`/api/runs/${encodeURIComponent(runId)}`);
 }
 
@@ -49,6 +71,36 @@ export function startRun(req: StartRunRequest): Promise<StartRunResponse> {
     method: "POST",
     body: JSON.stringify(req),
   });
+}
+
+export function listProjects(): Promise<Project[]> {
+  return request("/api/projects");
+}
+
+export function getProject(projectId: string): Promise<Project> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}`);
+}
+
+export function createProject(req: ProjectCreateRequest): Promise<Project> {
+  return request("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function updateProject(projectId: string, req: ProjectUpdateRequest): Promise<Project> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(req),
+  });
+}
+
+export function deleteProject(projectId: string): Promise<void> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+}
+
+export function listProjectRuns(projectId: string): Promise<RunSummary[]> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/runs`);
 }
 
 export { ApiError };

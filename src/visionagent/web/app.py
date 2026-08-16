@@ -157,6 +157,7 @@ def get_run(run_id: str) -> dict:
             "goal": active.goal,
             "status": "running",
             "started_at": active.started_at,
+            "serial": active.serial,
         }
     raise HTTPException(status_code=404, detail="run not found")
 
