@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="VISIONAGENT_", env_file=".env", extra="ignore")
+
+    model: str = "gemini-3.1-flash-live-preview"
+    adb_path: str = "adb"
+    max_turns: int = 40
+    turn_timeout_s: int = 600
+    action_timeout_s: int = 30
+    settle_poll_interval_s: float = 0.3
+    settle_max_wait_s: float = 5.0
+    max_text_length: int = 500
+    runs_dir: str = "runs"
+
+    # Comma-separated package allowlist. Empty means "any package the device reports"
+    # is a valid launch/stop target -- still subject to package-name syntax validation.
+    allowed_packages: str = ""
+
+    @property
+    def allowed_packages_list(self) -> list[str]:
+        return [p.strip() for p in self.allowed_packages.split(",") if p.strip()]
+
+
+class GeminiSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="", env_file=".env", extra="ignore")
+
+    gemini_api_key: str = ""

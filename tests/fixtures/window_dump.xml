@@ -1,0 +1,47 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.app"
+        content-desc="" checkable="false" checked="false" clickable="false" enabled="true"
+        focusable="false" focused="false" scrollable="false" long-clickable="false" password="false"
+        selected="false" bounds="[0,0][1080,2400]">
+    <node index="0" text="" resource-id="" class="android.widget.LinearLayout" package="com.example.app"
+          content-desc="" checkable="false" checked="false" clickable="false" enabled="true"
+          focusable="false" focused="false" scrollable="false" long-clickable="false" password="false"
+          selected="false" bounds="[0,100][1080,2400]">
+      <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.app"
+            content-desc="" checkable="false" checked="false" clickable="false" enabled="true"
+            focusable="false" focused="false" scrollable="false" long-clickable="false" password="false"
+            selected="false" bounds="[0,100][1080,300]">
+        <node index="0" text="Welcome back" resource-id="com.example.app:id/title" class="android.widget.TextView"
+              package="com.example.app" content-desc="" checkable="false" checked="false" clickable="false"
+              enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false"
+              password="false" selected="false" bounds="[40,150][600,250]"/>
+      </node>
+      <node index="1" text="" resource-id="com.example.app:id/email_field" class="android.widget.EditText"
+            package="com.example.app" content-desc="" checkable="false" checked="false" clickable="true"
+            enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false"
+            password="false" selected="false" bounds="[40,320][1040,420]"/>
+      <node index="2" text="" resource-id="com.example.app:id/password_field" class="android.widget.EditText"
+            package="com.example.app" content-desc="" checkable="false" checked="false" clickable="true"
+            enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false"
+            password="true" selected="false" bounds="[40,440][1040,540]"/>
+      <node index="3" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.app"
+            content-desc="" checkable="false" checked="false" clickable="false" enabled="true"
+            focusable="false" focused="false" scrollable="false" long-clickable="false" password="false"
+            selected="false" bounds="[40,600][1040,700]">
+        <node index="0" text="Sign in" resource-id="com.example.app:id/sign_in_button" class="android.widget.Button"
+              package="com.example.app" content-desc="" checkable="false" checked="false" clickable="true"
+              enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false"
+              password="false" selected="false" bounds="[40,600][1040,700]"/>
+      </node>
+      <node index="4" text="" resource-id="com.example.app:id/remember_me" class="android.widget.CheckBox"
+            package="com.example.app" content-desc="" checkable="true" checked="false" clickable="true"
+            enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false"
+            password="false" selected="false" bounds="[40,720][300,780]"/>
+      <node index="5" text="" resource-id="com.example.app:id/list" class="android.widget.ListView"
+            package="com.example.app" content-desc="" checkable="false" checked="false" clickable="false"
+            enabled="true" focusable="false" focused="false" scrollable="true" long-clickable="false"
+            password="false" selected="false" bounds="[0,800][1080,2400]"/>
+    </node>
+  </node>
+</hierarchy>

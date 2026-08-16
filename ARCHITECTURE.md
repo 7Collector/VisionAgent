@@ -1,0 +1,188 @@
+# Architecture
+
+How VisionAgent is put together, and why.
+
+## What this is
+
+VisionAgent is an autonomous UI-testing agent for native apps. It drives a
+real device through the Gemini Live API: each turn the model receives a
+screenshot plus a compacted UI hierarchy and acts through tool calls (tap,
+type, scroll, launch/stop an app, ...), until it calls `finish` with a
+pass/fail/inconclusive verdict for a free-form natural-language goal.
+
+Android is implemented first (M1, "walking skeleton"). Everything above the
+driver layer (`core/`, `llm/`, `cli.py`) is platform-agnostic by design so iOS
+can be added later — see `src/visionagent/drivers/ios/README.md` for the
+contract a new driver must satisfy.
+
+Two decisions shape everything in this codebase: the model never gets raw shell access (see Safety model below), and the
+platform seam (`DeviceDriver`) is a hard boundary, not a convenience.
+
+## Commands
+
+```bash
+uv sync                          # install/sync dependencies
+cp .env.example .env             # then set GEMINI_API_KEY
+
+uv run visionagent devices                                     # list attached adb devices/emulators
+uv run visionagent run "<goal>" [--device SERIAL] [--app PKG]  # run a test
+
+uv run visionagent-web            # web UI backend, http://127.0.0.1:8000
+cd web/frontend && npm run dev    # web UI frontend dev server, http://localhost:5173 (proxies /api)
+
+uv run pytest                                    # full offline unit test suite (no device/API key needed)
+uv run pytest tests/unit/test_adb.py             # one file
+uv run pytest tests/unit/test_adb.py::TestCoordinateClamping::test_tap_clamps_out_of_bounds_coordinates  # one test
+
+uv run ruff check .               # lint (backend)
+uv run ruff check . --fix         # lint, autofix what's safe
+cd web/frontend && npm run build  # typecheck + production build (frontend)
+cd web/frontend && npm run lint   # lint (frontend, oxlint)
+```
+
+All unit tests run offline — `AdbClient` takes an injectable `runner` (no real
+`adb`/subprocess calls), and `AgentSession` takes an injectable `client` (no
+real Gemini/websocket calls). Both the CLI and the web UI have since been
+verified end-to-end against a real device + API key (see the Gemini Live API
+gotcha below, found during that verification).
+
+**Gemini Live API gotcha:** `gemini-3.1-flash-live-preview` rejects
+`response_modalities=[TEXT]` outright (websocket close 1007, "combination of
+response modalities not supported"). `AUDIO` is the only modality it accepts
+for this model — `llm/gemini_live.py` sets `response_modalities=[AUDIO]` with
+`output_audio_transcription` enabled, and reads the model's words back out of
+`message.server_content.output_transcription.text` (not `message.text`,
+which reflects text *parts*, and there are none when the modality is AUDIO).
+Don't "fix" this back to TEXT — it will reintroduce the 1007.
+
+## Architecture
+
+Data flows in one direction through four layers; each only knows about the
+layer directly below it. `cli.py` and `web/` are two peer entrypoints that
+both go through `core/runner.py` to stand up a run the same way:
+
+```
+cli.py ─┐
+        ├─> core/runner.py (prepare_android_run: device discovery, --app launch, AgentSession construction)
+web/  ──┘        -> core/session.py   (AgentSession: the turn loop)
+                       -> core/tools/registry.py + core/tools/*.py  (tool dispatch)
+                       -> llm/gemini_live.py                        (Live API transport)
+                       -> core/device.py (DeviceDriver ABC) / core/frames.py (FrameSource ABC)
+                            -> drivers/android/*                     (the only Android-specific code)
+```
+
+**`drivers/android/adb.py`** is the safety boundary and the only file that
+shells out to `adb`. Every public method is one named, validated operation
+(`tap`, `swipe`, `text`, `launch`, `force_stop`, ...) — there is no
+pass-through "run this shell command" method anywhere on this class or on
+`DeviceDriver` above it. Package names are regex-validated, checked against
+`list_packages()`, and optionally checked against a configured allowlist;
+coordinates are clamped to real screen bounds; keys come from the `NavKey`
+enum, never a raw keycode string. `tests/unit/test_adb.py` documents exactly
+what it's expected to reject (shell metacharacters, path traversal, OOB
+coordinates, arbitrary keycodes). When touching this file, preserve that
+property — anything reachable from a tool call must stay a closed, validated
+operation set.
+
+**`drivers/android/hierarchy.py`** parses a raw `uiautomator dump` XML string
+into a compacted `UiTree` (`core/models.py`). Pure layout wrappers are
+dropped; only clickable/scrollable/checkable/editable nodes or nodes carrying
+text/content-desc survive, each assigned a stable-per-turn `element_id`. This
+compaction is the main lever on model accuracy and token cost — the model
+acts via `element_id`, resolved to the node's bounds center by the tool
+handlers in `core/tools/interaction.py`, with raw x,y as a fallback for
+canvas/game surfaces with no hierarchy.
+
+**`core/tools/registry.py`** decouples tool declaration from the Gemini SDK:
+`Tool.parameters` is a plain JSON-Schema dict, and `llm/gemini_live.py` is the
+only place that converts it into `types.FunctionDeclaration`
+(`parameters_json_schema=...`). A `ToolContext` (driver, current `UiTree`,
+shared `findings`/`finished` lists) is passed into every handler; `finish` and
+`report_finding` (`core/tools/control.py`) mutate those shared lists rather
+than returning a special value, since `AgentSession` needs to observe them
+after the Live loop ends regardless of how it ended.
+
+**`llm/gemini_live.py`** wraps `google.genai`'s async Live session. The
+non-obvious part: `GeminiLiveClient.run_turn()` drives one whole model
+generation to completion, and a single "turn" can contain many sequential
+tool calls — the Live API expects `send_tool_response` (and, for images,
+`send_realtime_input`) to be called *from inside* the same `receive()`
+iteration that produced the `tool_call`, not after a new call to `receive()`.
+`on_tool_call` is a caller-supplied async callback so this file has no
+knowledge of `ToolRegistry` or `DeviceDriver`. It also owns reconnect: on
+`ConnectionClosed` it replays the sent-content history and re-anchors the
+model with the last known frame/hierarchy before resuming.
+
+**`core/session.py`**'s `AgentSession` is where the loop guards live:
+`max_turns` (counted in tool calls, not model turns, since one Live turn can
+contain many), a wall-clock `turn_timeout_s` via `asyncio.wait_for`, and
+no-progress detection (`_track_progress`) that hashes the post-action
+`UiTree` plus the exact tool name+args — repeating the identical action with
+an unchanged hierarchy warns the model after 3 repeats and force-aborts the
+run after 6. `AgentSession.__init__` accepts an optional pre-built `client`
+specifically so tests can inject a fake `GeminiLiveClient`-shaped object and
+exercise the whole loop (`_on_tool_call`, guards, outcome determination)
+without a real websocket — see `tests/unit/test_session.py`'s `ScriptedClient`
+for the pattern.
+
+**`reporting/`** — `trace.py` writes `runs/<run_id>/run.json` (the
+machine-readable source of truth: every `TraceEntry` plus a relative path to
+its frame JPEG) and the frame files themselves; `html.py` reads that same
+`run.json` back and inlines every frame as a base64 data URI so
+`report.html` is a single file, shareable with no dependency on the
+`frames/` directory next to it.
+
+**`core/runner.py`** is the shared setup path for both entrypoints:
+`prepare_android_run()` does device discovery, the optional `--app`
+pre-launch, and `AgentSession` construction, returning a `PreparedRun`
+(session + driver + serial). `cli.py` and `web/runs.py` both call it instead
+of duplicating that sequence — if you add a step here (e.g. a new pre-run
+check), both entrypoints get it for free.
+
+**`core/events.py`** defines `RunEvent`/`RunEventType`, the observability
+seam `AgentSession` emits through. `AgentSession.__init__` takes an optional
+`on_event: EventSink` (a sync, non-blocking callback) — `None` everywhere in
+the CLI path, so it's zero-cost there. Events fire at run start, each
+tool-call start/finish (finish carries the result + a base64 frame, same
+technique `reporting/html.py` uses for its own images), each `report_finding`
+call, and run end. `llm/gemini_live.py`'s `run_turn()` separately takes an
+`on_text_chunk` callback fired per `output_transcription` fragment, so live
+commentary doesn't wait for a whole turn to accumulate.
+
+**`web/`** is the FastAPI+WebSocket product surface (`visionagent-web`
+entrypoint). `runs.py`'s `RunManager` allows exactly one active run at a time
+(409 if you try to start a second) and only tracks that run in memory — once
+it finishes, `TraceWriter`/`render_html` write it to disk exactly like the
+CLI does, and it's read back from there (`list_run_summaries`), not kept in a
+parallel in-memory history. `events.py`'s `RunEventBus` fans one run's
+`RunEvent`s out to every connected WS client via per-subscriber queues (a
+slow client can't block others or the run itself). `video.py`'s
+`ScreencapPoller` is a *separate* producer from `AgentSession`'s own
+post-action screenshots — it polls `adb screencap` on a timer (~8-10fps,
+only while ≥1 client is watching) for the continuous device mirror; see the
+README's "Video pipeline" section for why this isn't true scrcpy streaming.
+`web/frontend/` is a standalone Vite+React+TS project (`npm install`/`npm run
+dev`/`npm run build` inside it) — the Vite dev server proxies `/api` to the
+FastAPI backend (`vite.config.ts`); `npm run build`'s output is served
+directly by `visionagent-web` in production (no separate frontend process).
+
+## Conventions specific to this repo
+
+- **No raw shell/process execution reachable from a tool call, ever.** This is
+  the property the whole safety story rests on. If you add a new Android
+  capability, add a named method to `AdbClient` with the same validate-first
+  pattern, not a generic escape hatch.
+- **Tests fake the transport boundary, not the logic above it.** `AdbClient`
+  tests inject a `Runner` (`Callable[[list[str]], CompletedProcess]`);
+  `AgentSession` tests inject a fake `GeminiLiveClient`; `RunManager` tests
+  inject a fake `prepare_android_run` that builds a real `AgentSession` around
+  a fake driver/client. Prefer this over mocking internal methods when adding
+  tests. `tests/unit/test_web_runs.py`'s `GatedClient` is the pattern for
+  testing anything background-task-shaped: it lets `on_tool_call` run (so the
+  session's outcome is decided) but blocks `run_turn` from *returning* until
+  the test calls `release()`, so "a run is active" is a deterministic state to
+  assert on rather than a race against a real background task.
+- **`DeviceDriver`/`FrameSource` are the only platform-specific surface.**
+  Anything added to `core/`, `core/tools/`, `llm/`, or `cli.py` must not
+  import from `drivers/android/*` directly, or the iOS driver won't be a
+  drop-in later.
