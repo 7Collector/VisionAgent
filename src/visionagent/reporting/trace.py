@@ -28,6 +28,7 @@ class TraceWriter:
         started_at: float,
         finished_at: float,
         run_id: str | None = None,
+        project_id: str | None = None,
     ) -> Path:
         run_id = run_id or f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
         run_dir = self.runs_dir / run_id
@@ -45,6 +46,7 @@ class TraceWriter:
 
         payload = {
             "run_id": run_id,
+            "project_id": project_id,
             "goal": goal,
             "model": model,
             "device": device.model_dump(),

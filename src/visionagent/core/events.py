@@ -14,6 +14,7 @@ class RunEventType(str, Enum):
     TOOL_CALL_STARTED = "tool_call_started"
     TOOL_CALL_FINISHED = "tool_call_finished"
     FINDING = "finding"
+    PLAN_UPDATED = "plan_updated"
     RUN_FINISHED = "run_finished"
 
 

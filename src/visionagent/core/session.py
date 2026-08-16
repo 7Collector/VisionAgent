@@ -10,16 +10,15 @@ from visionagent.core.device import DeviceDriver
 from visionagent.core.events import EventSink, RunEvent, RunEventType
 from visionagent.core.frames import FrameSource
 from visionagent.core.models import Finding, RunOutcome, TraceEntry, UiTree, Verdict
+from visionagent.core.projects import PlanStep, Project, render_brief
 from visionagent.core.tools.registry import ToolContext, ToolRegistry, default_registry
 from visionagent.llm.gemini_live import GeminiLiveClient, LiveSessionDropped, Turn
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_INSTRUCTION = """\
-You are an autonomous UI testing agent for a native Android app. You are given a \
-GOAL describing what to test or verify, either end-to-end or in a specific part of \
-the app. You act exclusively through tool calls -- you have no other way to affect \
-the device.
+You are an autonomous UI testing agent for a native Android app. You act \
+exclusively through tool calls -- you have no other way to affect the device.
 
 Each time you act, you receive back: whether the action succeeded, a screenshot of \
 the resulting screen, and a compacted UI hierarchy as indented text. Each hierarchy \
@@ -40,9 +39,28 @@ If you repeat an action and the UI hierarchy isn't changing, you will be warned 
 the tool response. Don't keep repeating the same action -- try a different element, \
 scroll to reveal more content, or reconsider your approach.
 
-Call finish exactly once, when the goal is met, cannot be met, or you are stuck. \
-Give finish a clear verdict (pass/fail/inconclusive) and a summary a human can act \
-on without re-watching the run.
+You are usually working one session of a longer-running mission, not a one-shot \
+task -- the first message may include a MISSION that spans many sessions, plus what \
+earlier sessions already established (their summaries, notes, and a carried-over \
+plan). Treat that as ground truth: don't re-explore what a previous session already \
+verified, and don't repeat a dead end it already tried.
+
+When a mission is present:
+  - Call update_plan early to decompose the mission into concrete steps, and again \
+whenever a step's status changes or you discover new work. Keep the plan honest \
+about what's actually left, since the next session resumes from it.
+  - Call remember for any durable fact a future session would otherwise waste time \
+rediscovering (a UI quirk, where something is hidden, an approach that doesn't \
+work). Don't use it for bugs (report_finding) or plan state (update_plan).
+  - Don't call finish just because one sub-goal is done. Keep working the mission \
+until you've made real progress and hit a natural stopping point for this session, \
+or you are stuck, or the whole mission is complete -- then finish with a summary \
+and plan state a future session can pick up from cleanly.
+
+Call finish exactly once, when this session's work is done, the mission cannot be \
+completed, or you are stuck. Give finish a clear verdict (pass/fail/inconclusive) \
+and a summary a human -- or a future session -- can act on without re-watching the \
+run.
 """
 
 _ACTION_TOOLS = frozenset({"tap", "input_text", "scroll", "press_key", "launch_app", "stop_app", "restart_app"})
@@ -67,6 +85,11 @@ class SessionResult:
     frames: list[bytes | None] = field(default_factory=list)  # frames[i] pairs with trace[i]
     tool_calls_used: int = 0
     aborted_reason: str | None = None
+    # This session's contribution to the project's cross-session memory (see
+    # core/projects.py's RunRecord/render_brief) -- empty unless the model
+    # called update_plan/remember.
+    plan: list[PlanStep] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
 
 
 class AgentSession:
@@ -81,13 +104,14 @@ class AgentSession:
         frame_source: FrameSource,
         api_key: str,
         model: str,
-        max_turns: int = 40,
-        turn_timeout_s: int = 600,
+        max_turns: int = 120,
+        turn_timeout_s: int = 1800,
         settle_poll_interval_s: float = 0.3,
         settle_max_wait_s: float = 5.0,
         registry: ToolRegistry | None = None,
         client: GeminiLiveClient | None = None,
         on_event: EventSink | None = None,
+        project: Project | None = None,
     ) -> None:
         self.driver = driver
         self.frame_source = frame_source
@@ -104,9 +128,16 @@ class AgentSession:
         # Optional live-observability hook (the web UI). None by default, so
         # the CLI path is zero-cost and behaves exactly as before this existed.
         self._on_event = on_event
+        # The standing mission this session belongs to, if any. Drives the
+        # brief sent alongside the goal (render_brief) and credential
+        # redaction in the persisted trace -- None for a one-off run, exactly
+        # like today.
+        self.project = project
 
         self.findings: list[Finding] = []
         self.finished: list[RunOutcome] = []
+        self.notes: list[str] = []
+        self.plan: list[PlanStep] = []
 
         self._current_tree: UiTree | None = None
         self._tool_call_count = 0
@@ -140,7 +171,8 @@ class AgentSession:
                 )
                 self._last_digest = self._current_tree.digest()
                 initial_frame = self.frame_source.capture()
-                await client.send_goal(goal, initial_frame, self._current_tree.render())
+                brief = render_brief(self.project) if self.project else None
+                await client.send_goal(goal, initial_frame, self._current_tree.render(), brief=brief)
 
                 remaining = start + self.turn_timeout_s - time.monotonic()
                 if remaining <= 0:
@@ -183,7 +215,20 @@ class AgentSession:
             frames=self._frames,
             tool_calls_used=self._tool_call_count,
             aborted_reason=aborted_reason,
+            plan=self.plan,
+            notes=self.notes,
         )
+
+    def _redact(self, args: dict) -> dict[str, object]:
+        """Strip credential values out of tool args before they're persisted
+        to the trace (and so into run.json/report.html). The model still sees
+        the real value -- this only affects what gets written to disk."""
+        if self.project is None or not self.project.credentials:
+            return args
+        secret_values = {c.value for c in self.project.credentials if c.value}
+        if not secret_values:
+            return args
+        return {k: ("***" if isinstance(v, str) and v in secret_values else v) for k, v in args.items()}
 
     def _on_text_chunk(self, text: str) -> None:
         self._emit(RunEventType.MODEL_TEXT, {"text": text})
@@ -206,7 +251,12 @@ class AgentSession:
         self._emit(RunEventType.TOOL_CALL_STARTED, {"index": self._tool_call_count - 1, "tool_name": name, "args": args})
 
         ctx = ToolContext(
-            driver=self.driver, tree=self._current_tree, findings=self.findings, finished=self.finished
+            driver=self.driver,
+            tree=self._current_tree,
+            findings=self.findings,
+            finished=self.finished,
+            notes=self.notes,
+            plan=self.plan,
         )
         result = self.registry.dispatch(name, args, ctx)
 
@@ -216,6 +266,8 @@ class AgentSession:
                 RunEventType.FINDING,
                 {"severity": finding.severity.value, "summary": finding.summary, "detail": finding.detail},
             )
+        if name == "update_plan" and result.ok:
+            self._emit(RunEventType.PLAN_UPDATED, {"plan": [step.model_dump() for step in self.plan]})
 
         frame: bytes | None = None
         if name in _ACTION_TOOLS and result.ok:
@@ -256,7 +308,7 @@ class AgentSession:
             TraceEntry(
                 index=self._tool_call_count - 1,
                 tool_name=name,
-                args=args,
+                args=self._redact(args),
                 result_ok=result.ok,
                 result_message=result.message,
                 ui_hierarchy_digest=digest,

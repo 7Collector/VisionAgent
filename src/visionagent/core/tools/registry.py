@@ -6,19 +6,23 @@ from typing import Any
 
 from visionagent.core.device import DeviceDriver
 from visionagent.core.models import ActionResult, Finding, RunOutcome, UiTree
+from visionagent.core.projects import PlanStep
 
 
 @dataclass
 class ToolContext:
     """Everything a tool handler needs. `tree` is the compacted hierarchy for the
-    *current* turn (element_ids are only stable within one turn). `findings` and
-    `finished` are owned by the session and shared across every turn's context so
-    a handler's mutations (report_finding/finish) persist across the run."""
+    *current* turn (element_ids are only stable within one turn). `findings`,
+    `finished`, `notes`, and `plan` are owned by the session and shared across
+    every turn's context so a handler's mutations (report_finding/finish/
+    remember/update_plan) persist across the run."""
 
     driver: DeviceDriver
     tree: UiTree
     findings: list[Finding]
     finished: list[RunOutcome]
+    notes: list[str]
+    plan: list[PlanStep]
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ActionResult]

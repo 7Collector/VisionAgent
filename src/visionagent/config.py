@@ -8,13 +8,14 @@ class Settings(BaseSettings):
 
     model: str = "gemini-3.1-flash-live-preview"
     adb_path: str = "adb"
-    max_turns: int = 40
-    turn_timeout_s: int = 600
+    max_turns: int = 120
+    turn_timeout_s: int = 1800
     action_timeout_s: int = 30
     settle_poll_interval_s: float = 0.3
     settle_max_wait_s: float = 5.0
     max_text_length: int = 500
     runs_dir: str = "runs"
+    projects_dir: str = "projects"
 
     # Comma-separated package allowlist. Empty means "any package the device reports"
     # is a valid launch/stop target -- still subject to package-name syntax validation.

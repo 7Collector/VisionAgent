@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from visionagent.config import Settings
 from visionagent.core.events import EventSink
+from visionagent.core.projects import Project
 from visionagent.core.session import AgentSession
 from visionagent.drivers.android.adb import AdbClient, AdbError
 from visionagent.drivers.android.driver import AndroidDriver
@@ -63,11 +64,16 @@ def prepare_android_run(
     app_package: str | None,
     max_turns: int | None,
     on_event: EventSink | None = None,
+    project: Project | None = None,
 ) -> PreparedRun:
     if not api_key:
         raise MissingApiKeyError("GEMINI_API_KEY is not set (see .env.example).")
 
-    serial = discover_device(settings.adb_path, device)
+    serial = discover_device(settings.adb_path, device or (project.device_serial if project else None))
+
+    # A project's app_package is a default, not an override -- an explicit
+    # --app/app param always wins.
+    app_package = app_package or (project.app_package if project else None)
 
     allowed = settings.allowed_packages_list
     if app_package and allowed and app_package not in allowed:
@@ -91,16 +97,19 @@ def prepare_android_run(
             raise AppLaunchError(f"Failed to launch {app_package}: {launch_result.message}")
         time.sleep(1.5)  # let the app settle before the first observation
 
+    effective_max_turns = max_turns or (project.max_turns if project else None) or settings.max_turns
+
     session = AgentSession(
         driver=driver,
         frame_source=frame_source,
         api_key=api_key,
         model=settings.model,
-        max_turns=max_turns or settings.max_turns,
+        max_turns=effective_max_turns,
         turn_timeout_s=settings.turn_timeout_s,
         settle_poll_interval_s=settings.settle_poll_interval_s,
         settle_max_wait_s=settings.settle_max_wait_s,
         on_event=on_event,
+        project=project,
     )
 
     return PreparedRun(session=session, driver=driver, serial=serial)

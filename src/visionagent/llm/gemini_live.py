@@ -126,11 +126,17 @@ class GeminiLiveClient:
             self._last_frame = frame
         self._last_hierarchy_text = hierarchy_text
 
-    async def send_goal(self, goal: str, frame: bytes, hierarchy_text: str) -> None:
+    async def send_goal(self, goal: str, frame: bytes, hierarchy_text: str, brief: str | None = None) -> None:
+        # `brief` (project mission/instructions/credentials/prior-session recap,
+        # see core/projects.py's render_brief) is folded into this same Content
+        # rather than sent as a separate turn, so it rides along in _history and
+        # is automatically replayed by _reconnect -- no separate re-anchor logic
+        # needed for it.
+        text = f"{brief}\n\nTHIS SESSION: {goal}" if brief else f"GOAL: {goal}"
         content = types.Content(
             role="user",
             parts=[
-                types.Part(text=f"GOAL: {goal}\n\nUI HIERARCHY:\n{hierarchy_text}"),
+                types.Part(text=f"{text}\n\nUI HIERARCHY:\n{hierarchy_text}"),
                 types.Part.from_bytes(data=frame, mime_type="image/jpeg"),
             ],
         )

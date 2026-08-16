@@ -17,6 +17,7 @@ from visionagent.core.models import (
     UiTree,
     Verdict,
 )
+from visionagent.core.projects import Credential, Project
 from visionagent.core.session import AgentSession
 from visionagent.llm.gemini_live import LiveSessionDropped, Turn
 
@@ -93,7 +94,7 @@ class ScriptedClient:
     def __init__(self, script: list[tuple[str, dict[str, Any]]], final_text: str = "done") -> None:
         self.script = script
         self.final_text = final_text
-        self.sent_goal: tuple[str, bytes, str] | None = None
+        self.sent_goal: tuple[str, bytes, str, str | None] | None = None
 
     async def __aenter__(self) -> Self:
         return self
@@ -101,8 +102,10 @@ class ScriptedClient:
     async def __aexit__(self, *exc_info: object) -> None:
         return None
 
-    async def send_goal(self, goal: str, frame: bytes, hierarchy_text: str) -> None:
-        self.sent_goal = (goal, frame, hierarchy_text)
+    async def send_goal(
+        self, goal: str, frame: bytes, hierarchy_text: str, brief: str | None = None
+    ) -> None:
+        self.sent_goal = (goal, frame, hierarchy_text, brief)
 
     async def run_turn(
         self, on_tool_call: ToolCallback, on_text_chunk: Callable[[str], None] | None = None
@@ -350,3 +353,82 @@ class TestEvents:
         result = await session.run("goal")  # must not raise with no on_event configured
 
         assert result.outcome.verdict == Verdict.INCONCLUSIVE
+
+
+def make_project(**overrides: Any) -> Project:
+    defaults: dict[str, Any] = {
+        "id": "proj-1",
+        "name": "Checkout",
+        "long_term_goal": "Test checkout end to end",
+        "created_at": 0.0,
+        "updated_at": 0.0,
+    }
+    return Project(**{**defaults, **overrides})
+
+
+class TestProjectContext:
+    async def test_brief_sent_alongside_goal(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        client = ScriptedClient([("finish", {"verdict": "pass", "summary": "ok"})])
+        project = make_project(instructions="Use the staging build.")
+        session = make_session(driver, frames, client, project=project)
+
+        await session.run("check the profile screen")
+
+        assert client.sent_goal is not None
+        goal, _frame, _hierarchy, brief = client.sent_goal
+        assert goal == "check the profile screen"
+        assert brief is not None
+        assert "MISSION: Test checkout end to end" in brief
+        assert "STANDING INSTRUCTIONS:\n  Use the staging build." in brief
+
+    async def test_no_project_sends_no_brief(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        client = ScriptedClient([("finish", {"verdict": "pass", "summary": "ok"})])
+        session = make_session(driver, frames, client)
+
+        await session.run("goal")
+
+        assert client.sent_goal is not None
+        assert client.sent_goal[3] is None
+
+    async def test_plan_and_notes_flow_into_session_result(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        script = [
+            ("update_plan", {"steps": [{"description": "log in", "status": "done"}]}),
+            ("remember", {"note": "cart icon is top-right"}),
+            ("finish", {"verdict": "pass", "summary": "ok"}),
+        ]
+        session = make_session(driver, frames, ScriptedClient(script), project=make_project())
+
+        result = await session.run("goal")
+
+        assert [s.description for s in result.plan] == ["log in"]
+        assert result.notes == ["cart icon is top-right"]
+
+    async def test_credential_values_redacted_from_trace(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        project = make_project(credentials=[Credential(key="password", value="hunter2")])
+        script = [
+            ("input_text", {"element_id": 1, "text": "hunter2"}),
+            ("finish", {"verdict": "pass", "summary": "ok"}),
+        ]
+        session = make_session(driver, frames, ScriptedClient(script), project=project)
+
+        result = await session.run("goal")
+
+        input_text_entry = next(t for t in result.trace if t.tool_name == "input_text")
+        assert input_text_entry.args["text"] == "***"
+
+    async def test_no_credentials_leaves_args_untouched(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        script = [
+            ("input_text", {"element_id": 1, "text": "hello"}),
+            ("finish", {"verdict": "pass", "summary": "ok"}),
+        ]
+        session = make_session(driver, frames, ScriptedClient(script), project=make_project())
+
+        result = await session.run("goal")
+
+        input_text_entry = next(t for t in result.trace if t.tool_name == "input_text")
+        assert input_text_entry.args["text"] == "hello"

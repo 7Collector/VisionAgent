@@ -15,6 +15,7 @@ from visionagent.core.models import (
     UiTree,
     Verdict,
 )
+from visionagent.core.projects import PlanStep
 from visionagent.core.tools.registry import ToolContext, default_registry
 
 
@@ -97,7 +98,7 @@ def driver() -> FakeDriver:
 
 @pytest.fixture
 def ctx(driver: FakeDriver) -> ToolContext:
-    return ToolContext(driver=driver, tree=make_tree(), findings=[], finished=[])
+    return ToolContext(driver=driver, tree=make_tree(), findings=[], finished=[], notes=[], plan=[])
 
 
 class TestRegistry:
@@ -107,7 +108,7 @@ class TestRegistry:
         assert len(names) == len(set(names))
         assert {"tap", "input_text", "scroll", "press_key", "get_ui_hierarchy",
                 "list_packages", "launch_app", "stop_app", "restart_app",
-                "report_finding", "finish"} <= set(names)
+                "report_finding", "finish", "update_plan", "remember"} <= set(names)
 
     def test_dispatch_unknown_tool_returns_error_not_raise(self, ctx: ToolContext) -> None:
         registry = default_registry()
@@ -195,3 +196,26 @@ class TestControlTools:
         assert result.ok
         assert len(ctx.finished) == 1
         assert ctx.finished[0].verdict == Verdict.PASS
+
+    def test_update_plan_replaces_steps(self, ctx: ToolContext) -> None:
+        registry = default_registry()
+        ctx.plan.append(PlanStep(description="stale", status="done"))
+        result = registry.dispatch(
+            "update_plan",
+            {
+                "steps": [
+                    {"description": "log in", "status": "done"},
+                    {"description": "check profile screen", "status": "active"},
+                ]
+            },
+            ctx,
+        )
+        assert result.ok
+        assert [s.description for s in ctx.plan] == ["log in", "check profile screen"]
+        assert ctx.plan[1].status == "active"
+
+    def test_remember_appends_note(self, ctx: ToolContext) -> None:
+        registry = default_registry()
+        result = registry.dispatch("remember", {"note": "settings needs two scrolls"}, ctx)
+        assert result.ok
+        assert ctx.notes == ["settings needs two scrolls"]

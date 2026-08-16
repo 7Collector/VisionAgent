@@ -87,7 +87,9 @@ class GatedClient:
     async def __aexit__(self, *exc_info: object) -> None:
         return None
 
-    async def send_goal(self, goal: str, frame: bytes, hierarchy_text: str) -> None:
+    async def send_goal(
+        self, goal: str, frame: bytes, hierarchy_text: str, brief: str | None = None
+    ) -> None:
         return None
 
     async def run_turn(
@@ -107,6 +109,7 @@ def make_prepare_run(client: GatedClient) -> Callable[..., PreparedRun]:
         app_package: str | None,
         max_turns: int | None,
         on_event: Any,
+        project: Any = None,
     ) -> PreparedRun:
         driver = FakeDriver()
         session = AgentSession(
