@@ -1,5 +1,6 @@
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import "./App.css";
+import { AllRuns } from "./components/AllRuns";
 import { AppShell } from "./components/AppShell";
 import { Dashboard } from "./components/Dashboard";
 import { Landing } from "./components/Landing";
@@ -14,6 +15,7 @@ function App() {
         <Route path="/" element={<Landing />} />
         <Route path="/app" element={<AppShell />}>
           <Route index element={<Dashboard />} />
+          <Route path="runs" element={<AllRuns />} />
           <Route path="projects/new" element={<NewProject />} />
           <Route path="projects/:projectId" element={<ProjectDetail />} />
           <Route path="runs/:runId" element={<RunView />} />

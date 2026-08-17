@@ -5,8 +5,9 @@ How VisionAgent is put together, and why.
 ## What this is
 
 VisionAgent is an autonomous UI-testing agent for native apps. It drives a
-real device through the Gemini Live API: each turn the model receives a
-screenshot plus a compacted UI hierarchy and acts through tool calls (tap,
+real device through the Gemini API (`gemini-3.6-flash`, a standard
+`generateContent`/chat model): each turn the model receives a screenshot plus
+a compacted UI hierarchy and acts through tool calls (tap,
 type, scroll, launch/stop an app, ...), until it calls `finish` with a
 pass/fail/inconclusive verdict for a free-form natural-language goal.
 
@@ -48,18 +49,8 @@ cd web/frontend && npm run lint   # lint (frontend, oxlint)
 
 All unit tests run offline — `AdbClient` takes an injectable `runner` (no real
 `adb`/subprocess calls), and `AgentSession` takes an injectable `client` (no
-real Gemini/websocket calls). Both the CLI and the web UI have since been
-verified end-to-end against a real device + API key (see the Gemini Live API
-gotcha below, found during that verification).
-
-**Gemini Live API gotcha:** `gemini-3.1-flash-live-preview` rejects
-`response_modalities=[TEXT]` outright (websocket close 1007, "combination of
-response modalities not supported"). `AUDIO` is the only modality it accepts
-for this model — `llm/gemini_live.py` sets `response_modalities=[AUDIO]` with
-`output_audio_transcription` enabled, and reads the model's words back out of
-`message.server_content.output_transcription.text` (not `message.text`,
-which reflects text *parts*, and there are none when the modality is AUDIO).
-Don't "fix" this back to TEXT — it will reintroduce the 1007.
+real Gemini calls). Both the CLI and the web UI have since been verified
+end-to-end against a real device + API key.
 
 ## Architecture
 
@@ -72,7 +63,7 @@ cli.py ─┐
         ├─> core/runner.py (prepare_android_run: device discovery, --app launch, AgentSession construction)
 web/  ──┘        -> core/session.py   (AgentSession: the turn loop)
                        -> core/tools/registry.py + core/tools/*.py  (tool dispatch)
-                       -> llm/gemini_live.py                        (Live API transport)
+                       -> llm/gemini.py                             (generateContent transport)
                        -> core/device.py (DeviceDriver ABC) / core/frames.py (FrameSource ABC)
                             -> drivers/android/*                     (the only Android-specific code)
 ```
@@ -105,53 +96,69 @@ handlers in `core/tools/interaction.py`, with raw x,y as a fallback for
 canvas/game surfaces with no hierarchy.
 
 **`core/tools/registry.py`** decouples tool declaration from the Gemini SDK:
-`Tool.parameters` is a plain JSON-Schema dict, and `llm/gemini_live.py` is the
+`Tool.parameters` is a plain JSON-Schema dict, and `llm/gemini.py` is the
 only place that converts it into `types.FunctionDeclaration`
 (`parameters_json_schema=...`). A `ToolContext` (driver, current `UiTree`,
 shared `findings`/`finished`/`notes`/`plan` lists) is passed into every
 handler; `finish`/`report_finding`/`remember`/`update_plan`
 (`core/tools/control.py`) mutate those shared lists rather than returning a
-special value, since `AgentSession` needs to observe them after the Live loop
+special value, since `AgentSession` needs to observe them after the turn loop
 ends regardless of how it ended. `notes`/`plan` are the two tools a
 long-horizon mission uses to leave state for its *next* session — see
 `SessionResult.plan`/`.notes` in `core/session.py` and `RunRecord` in
 `core/projects.py` for where that state goes after the run ends.
 
-**`llm/gemini_live.py`** wraps `google.genai`'s async Live session. The
-non-obvious part: `GeminiLiveClient.run_turn()` drives one whole model
+**`llm/gemini.py`** wraps `google.genai`'s async chat session
+(`client.aio.chats.create`), a standard `generateContent`/streaming client,
+not the Live API. `GeminiClient.run_turn()` drives one whole model
 generation to completion, and a single "turn" can contain many sequential
-tool calls — the Live API expects `send_tool_response` (and, for images,
-`send_realtime_input`) to be called *from inside* the same `receive()`
-iteration that produced the `tool_call`, not after a new call to `receive()`.
-`on_tool_call` is a caller-supplied async callback so this file has no
-knowledge of `ToolRegistry` or `DeviceDriver`. It also owns reconnect: on
-`ConnectionClosed` it replays the sent-content history and re-anchors the
-model with the last known frame/hierarchy before resuming. `send_goal()`
-takes an optional `brief` (the project's mission/instructions/credentials/
+tool calls: each `send_message_stream` round trip either comes back with no
+function calls (turn done) or with one or more, which are dispatched
+sequentially through the caller-supplied async `on_tool_call` callback (so
+this file has no knowledge of `ToolRegistry` or `DeviceDriver`) before the
+next round trip is sent with the accumulated `FunctionResponse` parts (plus a
+fresh screenshot part per call). Automatic function calling is explicitly
+disabled (`AutomaticFunctionCallingConfig(disable=True)`) since tool dispatch
+is driven manually. There's no persistent connection to reconnect — a failed
+`send_message_stream` call is simply retried in place (default 3 attempts,
+raising `GeminiRequestFailed` after exhausting them), safe because the SDK
+only commits a turn to its internal chat history *after* a call fully
+completes, so a failed attempt never corrupts history. `send_goal()` takes an
+optional `brief` (the project's mission/instructions/credentials/
 prior-session recap, rendered by `core/projects.py`'s `render_brief()`) and
-folds it into the same `Content` as the goal rather than sending it as a
-separate turn, so it's part of `_history` and survives a reconnect for free
-instead of needing its own re-anchor logic.
+folds it into the same first `Content` as the goal rather than sending it as
+a separate turn, so it rides along in the SDK-managed history for free.
+`run_turn()` also takes an optional `drain_messages` callback (sync,
+non-blocking, same contract as `EventSink`) — the web UI's message-queue hook
+(see `core/session.py`/`web/runs.py`): called once per round trip, right
+before the next `send_message_stream`, and anything it returns is appended as
+extra text parts alongside that round's function responses, at no extra
+request cost.
 
 **`core/session.py`**'s `AgentSession` is where the loop guards live:
 `max_turns` (default 120, counted in tool calls, not model turns, since one
-Live turn can contain many), a wall-clock `turn_timeout_s` (default 1800s)
-via `asyncio.wait_for`, and no-progress detection (`_track_progress`) that
+turn can contain many), a wall-clock `turn_timeout_s` (default 1800s) via
+`asyncio.wait_for`, and no-progress detection (`_track_progress`) that
 hashes the post-action `UiTree` plus the exact tool name+args — repeating the
 identical action with an unchanged hierarchy warns the model after 3 repeats
 and force-aborts the run after 6. Both defaults went up (from 40/600) once
 sessions started being expected to make real progress on a mission in one
 sitting rather than finish a short goal. `AgentSession.__init__` accepts an
 optional pre-built `client` specifically so tests can inject a fake
-`GeminiLiveClient`-shaped object and exercise the whole loop (`_on_tool_call`,
-guards, outcome determination) without a real websocket — see
+`GeminiClient`-shaped object and exercise the whole loop (`_on_tool_call`,
+guards, outcome determination) without a real network call — see
 `tests/unit/test_session.py`'s `ScriptedClient` for the pattern. It also
 accepts an optional `project: Project | None`; when set, `run()` sends
 `render_brief(project)` alongside the goal, and `_redact()` strips any
 argument value that exactly matches one of the project's credential values
 out of every `TraceEntry` before it's appended — the model still receives the
-real value over the Live connection, but it never reaches `run.json` or
-`report.html`.
+real value from Gemini, but it never reaches `run.json` or `report.html`.
+It also accepts an optional `message_queue: asyncio.Queue[str] | None` (web
+UI only, `None` for the CLI): when set, `_drain_messages()` is passed to
+`client.run_turn()` as its `drain_messages` hook, so a message queued via
+`POST /api/runs/{run_id}/messages` (see `web/runs.py`) gets folded into the
+next tool-response round trip without costing a turn or a tool-call-budget
+slot.
 
 **`reporting/`** — `trace.py` writes `runs/<run_id>/run.json` (the
 machine-readable source of truth: every `TraceEntry` plus a relative path to
@@ -185,9 +192,9 @@ tool-call start/finish (finish carries the result + a base64 frame, same
 technique `reporting/html.py` uses for its own images), each `report_finding`
 call, each `update_plan` call (`PLAN_UPDATED`, carrying the full current
 plan — the frontend's `PlanPanel` just reads the latest one), and run end.
-`llm/gemini_live.py`'s `run_turn()` separately takes an `on_text_chunk`
-callback fired per `output_transcription` fragment, so live commentary
-doesn't wait for a whole turn to accumulate.
+`llm/gemini.py`'s `run_turn()` separately takes an `on_text_chunk` callback
+fired per streamed text delta, so live commentary doesn't wait for a whole
+turn to accumulate.
 
 **`web/`** is the FastAPI+WebSocket product surface (`visionagent-web`
 entrypoint). `runs.py`'s `RunManager` allows exactly one active run at a time
@@ -230,7 +237,7 @@ component library — there isn't one in `package.json` by design.
   pattern, not a generic escape hatch.
 - **Tests fake the transport boundary, not the logic above it.** `AdbClient`
   tests inject a `Runner` (`Callable[[list[str]], CompletedProcess]`);
-  `AgentSession` tests inject a fake `GeminiLiveClient`; `RunManager` tests
+  `AgentSession` tests inject a fake `GeminiClient`; `RunManager` tests
   inject a fake `prepare_android_run` that builds a real `AgentSession` around
   a fake driver/client. Prefer this over mocking internal methods when adding
   tests. `tests/unit/test_web_runs.py`'s `GatedClient` is the pattern for

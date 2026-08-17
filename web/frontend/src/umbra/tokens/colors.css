@@ -1,0 +1,23 @@
+:root{
+/* Surface ladder — canvas is near-black with a faint cool tint, never #000 */
+--canvas:#08090a;--surface-1:#0f1011;--surface-2:#141516;--surface-3:#18191a;--surface-4:#1f2022;
+/* Hairlines carry all structure; the system avoids drop shadows on dark */
+--hairline:#23252a;--hairline-strong:#34343a;--hairline-tertiary:#3e3e44;
+/* Ink ladder */
+--ink:#f7f8f8;--ink-muted:#d0d6e0;--ink-subtle:#8a8f98;--ink-tertiary:#62666d;
+/* Single chromatic accent — indigo */
+--accent:#6e5cf6;--accent-hover:#8f82ff;--accent-pressed:#5a49e0;--accent-ink:#ffffff;
+--accent-tint:rgba(110,92,246,0.14);--accent-tint-strong:rgba(110,92,246,0.28);--focus-ring:rgba(110,92,246,0.5);
+/* Semantics — used only for state, never as decoration */
+--success:#2fa95a;--success-tint:rgba(47,169,90,0.14);--warning:#f0a92e;--warning-tint:rgba(240,169,46,0.14);
+--danger:#e5484d;--danger-tint:rgba(229,72,77,0.14);
+/* Inverse surfaces — rare, for white pill CTAs and light-panel insets */
+--inverse-canvas:#ffffff;--inverse-surface-1:#f5f6f6;--inverse-surface-2:#ebecec;--inverse-ink:#08090a;
+--scrim:rgba(3,4,5,0.72);
+
+/* Semantic aliases — prefer these in product code */
+--text-primary:var(--ink);--text-secondary:var(--ink-muted);--text-tertiary:var(--ink-subtle);--text-disabled:var(--ink-tertiary);
+--text-accent:var(--accent-hover);--text-on-accent:var(--accent-ink);
+--bg-page:var(--canvas);--surface-card:var(--surface-1);--surface-card-hover:var(--surface-2);--surface-raised:var(--surface-3);--surface-input:var(--surface-1);
+--border-default:var(--hairline);--border-strong:var(--hairline-strong);--border-accent:var(--accent);
+}

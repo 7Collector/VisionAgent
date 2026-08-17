@@ -51,6 +51,28 @@ class UiNode(BaseModel):
     editable: bool = False
     enabled: bool = True
     depth: int = 0
+    # A friendly widget category (button/text-field/list/...), inferred from
+    # class name and flags -- a second signal for interactivity when
+    # `clickable` is unset, which is common on Compose/Flutter/canvas surfaces.
+    role: str = "view"
+    # The nearest surviving ancestor's element_id (stable only within this
+    # turn, like element_id itself) -- lets a caller fall back to tapping a
+    # parent's bounds when the accessible node and the real touch target
+    # don't line up. None for a top-level surviving node.
+    parent_id: int | None = None
+    long_clickable: bool = False
+    focusable: bool = False
+    selected: bool = False
+    # Only meaningful when scrollable: whether any descendant's raw bounds
+    # extend past this node's own bounds on that edge, the signature of a
+    # partially-scrolled list/pager clipped mid-item. A coarse, honestly-cheap
+    # proxy for "there's more content this way" -- not a true scroll offset,
+    # which uiautomator doesn't expose. core/session.py overlays it with
+    # facts observed from actually scrolling.
+    content_above: bool = False
+    content_below: bool = False
+    content_left: bool = False
+    content_right: bool = False
 
 
 class UiTree(BaseModel):
@@ -80,6 +102,7 @@ class UiTree(BaseModel):
                     ("S", n.scrollable),
                     ("K", n.checkable),
                     ("E", n.editable),
+                    ("L", n.long_clickable),
                 )
                 if on
             )
@@ -87,10 +110,26 @@ class UiTree(BaseModel):
             parts = [f"[{n.element_id}]", n.class_name.rsplit(".", 1)[-1]]
             if flags:
                 parts.append(f"({flags})")
+            parts.append(f"role={n.role}")
             if label:
                 parts.append(f'"{label}"')
             if n.resource_id:
                 parts.append(f"id={n.resource_id}")
+            if n.scrollable:
+                edges = [
+                    tag
+                    for tag, on in (
+                        ("more-above", n.content_above),
+                        ("more-below", n.content_below),
+                        ("more-left", n.content_left),
+                        ("more-right", n.content_right),
+                    )
+                    if on
+                ]
+                if edges:
+                    parts.append("scroll=" + "+".join(edges))
+            if n.selected:
+                parts.append("selected")
             lines.append("  " * n.depth + " ".join(parts))
         return "\n".join(lines)
 
@@ -145,3 +184,17 @@ class TraceEntry(BaseModel):
     result_message: str
     ui_hierarchy_digest: str
     timestamp: float
+    # Groups tool calls with the model commentary that preceded them for the
+    # turn-grouped feed/report (core/session.py's _step): a new step opens
+    # each time text resumes after at least one tool call.
+    step: int = 0
+    # This step's accumulated model commentary, snapshotted onto every trace
+    # entry in the step (all identical within one step) -- otherwise
+    # commentary only ever reaches the live event stream, never
+    # run.json/report.html.
+    preceding_text: str = ""
+    # Ground truth from the post-action verification in core/session.py's
+    # _on_tool_call (1.4): whether this action's hierarchy digest was
+    # unchanged, and (for a no-change tap) a parent-bounds hint.
+    no_visible_change: bool = False
+    hint: str = ""

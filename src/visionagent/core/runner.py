@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import time
 from dataclasses import dataclass
 
 from visionagent.config import Settings
 from visionagent.core.events import EventSink
-from visionagent.core.projects import Project
+from visionagent.core.projects import Project, Workflow
 from visionagent.core.session import AgentSession
 from visionagent.drivers.android.adb import AdbClient, AdbError
 from visionagent.drivers.android.driver import AndroidDriver
@@ -65,6 +66,8 @@ def prepare_android_run(
     max_turns: int | None,
     on_event: EventSink | None = None,
     project: Project | None = None,
+    workflow: Workflow | None = None,
+    message_queue: asyncio.Queue[str] | None = None,
 ) -> PreparedRun:
     if not api_key:
         raise MissingApiKeyError("GEMINI_API_KEY is not set (see .env.example).")
@@ -110,6 +113,8 @@ def prepare_android_run(
         settle_max_wait_s=settings.settle_max_wait_s,
         on_event=on_event,
         project=project,
+        workflow=workflow,
+        message_queue=message_queue,
     )
 
     return PreparedRun(session=session, driver=driver, serial=serial)

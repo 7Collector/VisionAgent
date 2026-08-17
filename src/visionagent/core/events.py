@@ -16,6 +16,7 @@ class RunEventType(str, Enum):
     FINDING = "finding"
     PLAN_UPDATED = "plan_updated"
     RUN_FINISHED = "run_finished"
+    USER_MESSAGE = "user_message"
 
 
 class RunEvent(BaseModel):

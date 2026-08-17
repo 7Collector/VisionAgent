@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from visionagent.config import GeminiSettings, Settings
-from visionagent.core.projects import ProjectNotFoundError, ProjectStore
+from visionagent.core.projects import ProjectNotFoundError, ProjectStore, WorkflowNotFoundError
 from visionagent.core.runner import (
     AppLaunchError,
     DeviceDiscoveryError,
@@ -18,18 +18,21 @@ from visionagent.core.runner import (
 )
 from visionagent.drivers.android.adb import AdbClient, AdbError
 from visionagent.web.runs import (
-    ActiveRunHandle,
+    CannotCancelRunningRunError,
     MissingGoalError,
-    RunAlreadyActiveError,
     RunManager,
     RunNotFoundError,
     list_run_summaries,
+    live_summary,
 )
 from visionagent.web.schemas import (
     ProjectCreateRequest,
     ProjectUpdateRequest,
+    SendMessageRequest,
     StartRunRequest,
     StartRunResponse,
+    WorkflowCreateRequest,
+    WorkflowUpdateRequest,
 )
 from visionagent.web.video import VideoRegistry
 
@@ -50,9 +53,19 @@ def get_devices() -> list[str]:
 
 
 @app.get("/api/packages")
-def get_packages(serial: str) -> list[str]:
+def get_packages(serial: str) -> list[dict]:
     try:
-        return AdbClient(serial=serial, adb_path=settings.adb_path, timeout_s=settings.action_timeout_s).list_packages()
+        client = AdbClient(serial=serial, adb_path=settings.adb_path, timeout_s=settings.action_timeout_s)
+        return [{"package_id": p, "label": client.humanize_package(p)} for p in client.list_packages(third_party=True)]
+    except AdbError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+
+
+@app.get("/api/packages/{package_id}/label")
+def get_package_label(package_id: str, serial: str) -> dict:
+    try:
+        client = AdbClient(serial=serial, adb_path=settings.adb_path, timeout_s=settings.action_timeout_s)
+        return {"package_id": package_id, "label": client.resolve_label(package_id)}
     except AdbError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
 
@@ -93,55 +106,102 @@ def delete_project(project_id: str) -> None:
         raise HTTPException(status_code=404, detail="project not found") from e
 
 
+@app.post("/api/projects/{project_id}/workflows", status_code=201)
+def create_workflow(project_id: str, req: WorkflowCreateRequest) -> dict:
+    try:
+        return project_store.add_workflow(
+            project_id, name=req.name, goal=req.goal, instructions=req.instructions
+        ).model_dump()
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=404, detail="project not found") from e
+
+
+@app.patch("/api/projects/{project_id}/workflows/{workflow_id}")
+def update_workflow(project_id: str, workflow_id: str, req: WorkflowUpdateRequest) -> dict:
+    fields = {k: v for k, v in req.model_dump().items() if v is not None}
+    try:
+        return project_store.update_workflow(project_id, workflow_id, **fields).model_dump()
+    except (ProjectNotFoundError, WorkflowNotFoundError) as e:
+        raise HTTPException(status_code=404, detail="not found") from e
+
+
+@app.delete("/api/projects/{project_id}/workflows/{workflow_id}", status_code=204)
+def delete_workflow(project_id: str, workflow_id: str) -> None:
+    try:
+        project_store.delete_workflow(project_id, workflow_id)
+    except (ProjectNotFoundError, WorkflowNotFoundError) as e:
+        raise HTTPException(status_code=404, detail="not found") from e
+
+
 @app.get("/api/projects/{project_id}/runs")
 def get_project_runs(project_id: str) -> list[dict]:
-    summaries = list_run_summaries(settings)
-    active = run_manager.active
-    if active is not None and active.project_id == project_id:
-        summaries.insert(0, _active_summary(active))
-    return [s for s in summaries if s.get("project_id") == project_id]
+    live = [
+        live_summary(h, run_manager.queue_position(h.run_id))
+        for h in run_manager.list_live()
+        if h.project_id == project_id
+    ]
+    finished = [s for s in list_run_summaries(settings) if s.get("project_id") == project_id]
+    return live + finished
+
+
+@app.get("/api/projects/{project_id}/workflows/{workflow_id}/runs")
+def get_workflow_runs(project_id: str, workflow_id: str) -> list[dict]:
+    live = [
+        live_summary(h, run_manager.queue_position(h.run_id))
+        for h in run_manager.list_live()
+        if h.project_id == project_id and h.workflow_id == workflow_id
+    ]
+    finished = [
+        s
+        for s in list_run_summaries(settings)
+        if s.get("project_id") == project_id and s.get("workflow_id") == workflow_id
+    ]
+    return live + finished
 
 
 @app.post("/api/runs", status_code=202)
 async def start_run(req: StartRunRequest) -> StartRunResponse:
     try:
-        run_id = await run_manager.start(
-            req.goal, req.device, req.app, req.max_turns, project_id=req.project_id
+        handle = await run_manager.start(
+            req.goal, req.device, req.app, req.max_turns, project_id=req.project_id, workflow_id=req.workflow_id
         )
-    except RunAlreadyActiveError as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
     except MissingApiKeyError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except MissingGoalError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    except ProjectNotFoundError as e:
-        raise HTTPException(status_code=404, detail="project not found") from e
+    except (ProjectNotFoundError, WorkflowNotFoundError) as e:
+        raise HTTPException(status_code=404, detail="project or workflow not found") from e
     except DeviceDiscoveryError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except AppLaunchError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
-    return StartRunResponse(run_id=run_id)
+    return StartRunResponse(
+        run_id=handle.run_id, status=handle.status, queue_position=run_manager.queue_position(handle.run_id)
+    )
 
 
-def _active_summary(active: ActiveRunHandle) -> dict:
-    return {
-        "run_id": active.run_id,
-        "project_id": active.project_id,
-        "goal": active.goal,
-        "status": "running",
-        "verdict": None,
-        "started_at": active.started_at,
-        "finished_at": None,
-    }
+@app.delete("/api/runs/{run_id}", status_code=204)
+def cancel_run(run_id: str) -> None:
+    try:
+        run_manager.cancel(run_id)
+    except RunNotFoundError as e:
+        raise HTTPException(status_code=404, detail="run not found") from e
+    except CannotCancelRunningRunError as e:
+        raise HTTPException(status_code=409, detail="run is already in progress, cannot cancel") from e
+
+
+@app.post("/api/runs/{run_id}/messages", status_code=204)
+def send_run_message(run_id: str, req: SendMessageRequest) -> None:
+    try:
+        run_manager.send_message(run_id, req.text)
+    except RunNotFoundError as e:
+        raise HTTPException(status_code=404, detail="run not found") from e
 
 
 @app.get("/api/runs")
 def get_runs() -> list[dict]:
-    summaries = list_run_summaries(settings)
-    active = run_manager.active
-    if active is not None:
-        summaries.insert(0, _active_summary(active))
-    return summaries
+    live = [live_summary(h, run_manager.queue_position(h.run_id)) for h in run_manager.list_live()]
+    return live + list_run_summaries(settings)
 
 
 @app.get("/api/runs/{run_id}")
@@ -149,29 +209,32 @@ def get_run(run_id: str) -> dict:
     run_json_path = Path(settings.runs_dir) / run_id / "run.json"
     if run_json_path.is_file():
         return json.loads(run_json_path.read_text())
-    active = run_manager.active
-    if active is not None and active.run_id == run_id:
-        return {
-            "run_id": run_id,
-            "project_id": active.project_id,
-            "goal": active.goal,
-            "status": "running",
-            "started_at": active.started_at,
-            "serial": active.serial,
-        }
-    raise HTTPException(status_code=404, detail="run not found")
+    try:
+        handle = run_manager.get_live(run_id)
+    except RunNotFoundError as e:
+        raise HTTPException(status_code=404, detail="run not found") from e
+    return {
+        "run_id": handle.run_id,
+        "project_id": handle.project_id,
+        "workflow_id": handle.workflow_id,
+        "goal": handle.goal,
+        "status": handle.status,
+        "started_at": handle.started_at,
+        "serial": handle.serial,
+        "queue_position": run_manager.queue_position(run_id),
+    }
 
 
 @app.websocket("/api/runs/{run_id}/events")
 async def run_events_ws(websocket: WebSocket, run_id: str) -> None:
     await websocket.accept()
     try:
-        active = run_manager.get_active(run_id)
+        handle = run_manager.get_live(run_id)
     except RunNotFoundError:
         await websocket.close(code=4404, reason="run not found or already finished")
         return
 
-    queue = active.bus.subscribe()
+    queue = handle.bus.subscribe()
     try:
         while True:
             event = await queue.get()
@@ -181,7 +244,7 @@ async def run_events_ws(websocket: WebSocket, run_id: str) -> None:
     except WebSocketDisconnect:
         pass
     finally:
-        active.bus.unsubscribe(queue)
+        handle.bus.unsubscribe(queue)
 
 
 @app.websocket("/api/devices/{serial}/live")

@@ -17,9 +17,9 @@ from visionagent.core.models import (
     UiTree,
     Verdict,
 )
-from visionagent.core.projects import Credential, Project
+from visionagent.core.projects import Credential, Project, Workflow
 from visionagent.core.session import AgentSession
-from visionagent.llm.gemini_live import LiveSessionDropped, Turn
+from visionagent.llm.gemini import GeminiRequestFailed, Turn
 
 ToolCallback = Callable[[str, dict[str, Any]], Awaitable[tuple[dict[str, Any], bytes | None]]]
 
@@ -88,7 +88,7 @@ class FakeFrameSource(FrameSource):
 
 
 class ScriptedClient:
-    """Stands in for GeminiLiveClient. `script` is a list of (name, args)
+    """Stands in for GeminiClient. `script` is a list of (name, args)
     tool calls to feed through on_tool_call, in order, within one run_turn."""
 
     def __init__(self, script: list[tuple[str, dict[str, Any]]], final_text: str = "done") -> None:
@@ -108,7 +108,10 @@ class ScriptedClient:
         self.sent_goal = (goal, frame, hierarchy_text, brief)
 
     async def run_turn(
-        self, on_tool_call: ToolCallback, on_text_chunk: Callable[[str], None] | None = None
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
     ) -> Turn:
         for name, args in self.script:
             await on_tool_call(name, args)
@@ -119,17 +122,67 @@ class ScriptedClient:
 
 class DroppingClient(ScriptedClient):
     async def run_turn(
-        self, on_tool_call: ToolCallback, on_text_chunk: Callable[[str], None] | None = None
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
     ) -> Turn:
-        raise LiveSessionDropped("simulated drop")
+        raise GeminiRequestFailed("simulated drop")
 
 
 class SlowClient(ScriptedClient):
     async def run_turn(
-        self, on_tool_call: ToolCallback, on_text_chunk: Callable[[str], None] | None = None
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
     ) -> Turn:
         await asyncio.sleep(0.2)
         return Turn(text="too slow", tool_calls=[])
+
+
+class CapturingClient(ScriptedClient):
+    """Like ScriptedClient, but records the (payload, frame) on_tool_call
+    returns for each scripted call -- lets tests assert on the tool-response
+    payload (no_visible_change/hint) the model would actually see."""
+
+    def __init__(self, script: list[tuple[str, dict[str, Any]]], final_text: str = "done") -> None:
+        super().__init__(script, final_text)
+        self.responses: list[dict[str, Any]] = []
+
+    async def run_turn(
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
+    ) -> Turn:
+        for name, args in self.script:
+            payload, _frame = await on_tool_call(name, args)
+            self.responses.append(payload)
+        if on_text_chunk is not None and self.final_text:
+            on_text_chunk(self.final_text)
+        return Turn(text=self.final_text, tool_calls=[])
+
+
+class InterleavedTextClient(ScriptedClient):
+    """Fires model commentary between bursts of tool calls, the way a real
+    Live turn does -- exercises step bumping (1.6) end to end."""
+
+    async def run_turn(
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
+    ) -> Turn:
+        if on_text_chunk is not None:
+            on_text_chunk("looking at the screen")
+        await on_tool_call("tap", {"element_id": 1})
+        await on_tool_call("tap", {"element_id": 1})
+        if on_text_chunk is not None:
+            on_text_chunk("now scrolling")
+        await on_tool_call("scroll", {"direction": "down"})
+        await on_tool_call("finish", {"verdict": "pass", "summary": "done"})
+        return Turn(text="now scrolling", tool_calls=[])
 
 
 class CrashingClient(ScriptedClient):
@@ -140,7 +193,10 @@ class CrashingClient(ScriptedClient):
     RUN_FINISHED and leaving the run unrecorded."""
 
     async def run_turn(
-        self, on_tool_call: ToolCallback, on_text_chunk: Callable[[str], None] | None = None
+        self,
+        on_tool_call: ToolCallback,
+        on_text_chunk: Callable[[str], None] | None = None,
+        drain_messages: Callable[[], list[str]] | None = None,
     ) -> Turn:
         raise RuntimeError("simulated unexpected SDK error")
 
@@ -245,7 +301,7 @@ class TestTransportFailures:
         result = await session.run("goal")
 
         assert result.outcome.verdict == Verdict.INCONCLUSIVE
-        assert "could not be recovered" in result.aborted_reason
+        assert "could not be completed" in result.aborted_reason
 
     async def test_timeout_yields_inconclusive(self) -> None:
         driver, frames = FakeDriver(), FakeFrameSource()
@@ -328,7 +384,12 @@ class TestEvents:
 
         finding_events = [e for e in events if e.type == RunEventType.FINDING]
         assert len(finding_events) == 1
-        assert finding_events[0].data == {"severity": "critical", "summary": "data loss", "detail": ""}
+        assert finding_events[0].data == {
+            "severity": "critical",
+            "summary": "data loss",
+            "detail": "",
+            "step": 0,
+        }
 
     async def test_run_finished_carries_outcome(self) -> None:
         driver, frames = FakeDriver(), FakeFrameSource()
@@ -355,11 +416,21 @@ class TestEvents:
         assert result.outcome.verdict == Verdict.INCONCLUSIVE
 
 
+def make_workflow(**overrides: Any) -> Workflow:
+    defaults: dict[str, Any] = {
+        "id": "wf-1",
+        "name": "Main",
+        "goal": "Test checkout end to end",
+        "created_at": 0.0,
+        "updated_at": 0.0,
+    }
+    return Workflow(**{**defaults, **overrides})
+
+
 def make_project(**overrides: Any) -> Project:
     defaults: dict[str, Any] = {
         "id": "proj-1",
         "name": "Checkout",
-        "long_term_goal": "Test checkout end to end",
         "created_at": 0.0,
         "updated_at": 0.0,
     }
@@ -370,8 +441,9 @@ class TestProjectContext:
     async def test_brief_sent_alongside_goal(self) -> None:
         driver, frames = FakeDriver(), FakeFrameSource()
         client = ScriptedClient([("finish", {"verdict": "pass", "summary": "ok"})])
-        project = make_project(instructions="Use the staging build.")
-        session = make_session(driver, frames, client, project=project)
+        project = make_project()
+        workflow = make_workflow(instructions="Use the staging build.")
+        session = make_session(driver, frames, client, project=project, workflow=workflow)
 
         await session.run("check the profile screen")
 
@@ -399,7 +471,9 @@ class TestProjectContext:
             ("remember", {"note": "cart icon is top-right"}),
             ("finish", {"verdict": "pass", "summary": "ok"}),
         ]
-        session = make_session(driver, frames, ScriptedClient(script), project=make_project())
+        session = make_session(
+            driver, frames, ScriptedClient(script), project=make_project(), workflow=make_workflow()
+        )
 
         result = await session.run("goal")
 
@@ -413,7 +487,7 @@ class TestProjectContext:
             ("input_text", {"element_id": 1, "text": "hunter2"}),
             ("finish", {"verdict": "pass", "summary": "ok"}),
         ]
-        session = make_session(driver, frames, ScriptedClient(script), project=project)
+        session = make_session(driver, frames, ScriptedClient(script), project=project, workflow=make_workflow())
 
         result = await session.run("goal")
 
@@ -426,9 +500,162 @@ class TestProjectContext:
             ("input_text", {"element_id": 1, "text": "hello"}),
             ("finish", {"verdict": "pass", "summary": "ok"}),
         ]
-        session = make_session(driver, frames, ScriptedClient(script), project=make_project())
+        session = make_session(
+            driver, frames, ScriptedClient(script), project=make_project(), workflow=make_workflow()
+        )
 
         result = await session.run("goal")
 
         input_text_entry = next(t for t in result.trace if t.tool_name == "input_text")
         assert input_text_entry.args["text"] == "hello"
+
+
+class OverflowingListDriver(FakeDriver):
+    """A screen with one scrollable container that always looks like it has
+    more content below -- and never actually settles/changes, so a tap or
+    scroll against it always reports no_visible_change."""
+
+    def ui_tree(self) -> UiTree:
+        return UiTree(
+            nodes=[
+                UiNode(
+                    element_id=1,
+                    class_name="android.widget.RecyclerView",
+                    resource_id="com.example.app:id/list",
+                    bounds=Rect(left=0, top=800, right=1080, bottom=2400),
+                    scrollable=True,
+                    content_below=True,
+                )
+            ]
+        )
+
+
+class ParentChildDriver(FakeDriver):
+    """A leaf node whose parent survived compaction too -- exercises the
+    tap-produced-no-change parent-bounds hint (1.4)."""
+
+    def ui_tree(self) -> UiTree:
+        return UiTree(
+            nodes=[
+                UiNode(
+                    element_id=1,
+                    class_name="android.widget.FrameLayout",
+                    bounds=Rect(left=0, top=0, right=200, bottom=200),
+                ),
+                UiNode(
+                    element_id=2,
+                    class_name="android.widget.ImageView",
+                    bounds=Rect(left=50, top=50, right=150, bottom=150),
+                    clickable=True,
+                    parent_id=1,
+                ),
+            ]
+        )
+
+
+class TestScrollCoverageGate:
+    async def test_finish_is_gated_once_when_a_container_was_never_scrolled(self) -> None:
+        driver, frames = OverflowingListDriver(), FakeFrameSource()
+        script = [("finish", {"verdict": "pass", "summary": "done"})]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        result = await session.run("goal")
+
+        assert client.responses[0]["ok"] is False
+        assert "hasn't been scrolled" in client.responses[0]["message"]
+        # The gated attempt never reaches control.py's finish handler, so the
+        # run ends up inconclusive rather than the gated verdict taking hold.
+        assert result.outcome.verdict == Verdict.INCONCLUSIVE
+
+    async def test_finish_gate_lets_a_second_attempt_through(self) -> None:
+        driver, frames = OverflowingListDriver(), FakeFrameSource()
+        script = [
+            ("finish", {"verdict": "pass", "summary": "first try"}),
+            ("finish", {"verdict": "pass", "summary": "second try"}),
+        ]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        result = await session.run("goal")
+
+        assert client.responses[0]["ok"] is False
+        assert client.responses[1]["ok"] is True
+        assert result.outcome.verdict == Verdict.PASS
+        assert result.outcome.summary == "second try"
+
+    async def test_scrolling_the_container_first_avoids_the_gate(self) -> None:
+        driver, frames = OverflowingListDriver(), FakeFrameSource()
+        script = [
+            ("scroll", {"element_id": 1, "direction": "down"}),
+            ("finish", {"verdict": "pass", "summary": "done"}),
+        ]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        result = await session.run("goal")
+
+        assert client.responses[1]["ok"] is True
+        assert result.outcome.verdict == Verdict.PASS
+
+
+class TestNoVisibleChange:
+    async def test_tap_with_unchanged_hierarchy_is_annotated(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        script = [("tap", {"element_id": 1}), ("finish", {"verdict": "pass", "summary": "done"})]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        await session.run("goal")
+
+        assert client.responses[0]["no_visible_change"] is True
+
+    async def test_no_visible_change_tap_includes_parent_bounds_hint(self) -> None:
+        driver, frames = ParentChildDriver(), FakeFrameSource()
+        script = [("tap", {"element_id": 2}), ("finish", {"verdict": "pass", "summary": "done"})]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        await session.run("goal")
+
+        assert client.responses[0]["no_visible_change"] is True
+        assert "[1]" in client.responses[0]["hint"]
+        assert "parent" in client.responses[0]["hint"]
+
+    async def test_finish_is_not_annotated_no_visible_change(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        script = [("finish", {"verdict": "pass", "summary": "done"})]
+        client = CapturingClient(script)
+        session = make_session(driver, frames, client)
+
+        await session.run("goal")
+
+        assert "no_visible_change" not in client.responses[0]
+
+
+class TestStepGrouping:
+    async def test_step_bumps_only_when_text_resumes_after_a_tool_call(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        session = make_session(driver, frames, InterleavedTextClient([]))
+
+        result = await session.run("goal")
+
+        steps_by_tool = [(t.tool_name, t.step) for t in result.trace]
+        assert steps_by_tool == [
+            ("tap", 0),
+            ("tap", 0),
+            ("scroll", 1),
+            ("finish", 1),
+        ]
+
+    async def test_preceding_text_is_persisted_onto_every_entry_in_the_step(self) -> None:
+        driver, frames = FakeDriver(), FakeFrameSource()
+        session = make_session(driver, frames, InterleavedTextClient([]))
+
+        result = await session.run("goal")
+
+        by_tool = {(t.tool_name, t.index): t.preceding_text for t in result.trace}
+        assert by_tool[("tap", 0)] == "looking at the screen"
+        assert by_tool[("tap", 1)] == "looking at the screen"
+        assert by_tool[("scroll", 2)] == "now scrolling"
+        assert by_tool[("finish", 3)] == "now scrolling"

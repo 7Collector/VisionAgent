@@ -1,0 +1,29 @@
+:root{
+--text-display-xl:600 80px/1.05 var(--font-display);--track-display-xl:-3px;
+--text-display-lg:600 56px/1.10 var(--font-display);--track-display-lg:-1.8px;
+--text-display-md:600 40px/1.15 var(--font-display);--track-display-md:-1px;
+--text-headline:600 28px/1.20 var(--font-display);--track-headline:-0.6px;
+--text-card-title:500 22px/1.25 var(--font-display);--track-card-title:-0.4px;
+--text-subhead:400 20px/1.40 var(--font-display);--track-subhead:-0.2px;
+--text-body-lg:400 18px/1.50 var(--font-text);--track-body-lg:-0.1px;
+--text-body:400 16px/1.50 var(--font-text);--track-body:-0.05px;
+--text-body-sm:400 14px/1.50 var(--font-text);--track-body-sm:0px;
+--text-caption:400 12px/1.40 var(--font-text);--track-caption:0px;
+--text-button:500 14px/1.20 var(--font-text);--track-button:0px;
+--text-eyebrow:500 12px/1.30 var(--font-mono);--track-eyebrow:0.6px;
+--text-mono:400 13px/1.50 var(--font-mono);--track-mono:0px;
+--weight-regular:400;--weight-medium:500;--weight-semibold:600;
+}
+.u-display-xl{font:var(--text-display-xl);letter-spacing:var(--track-display-xl)}
+.u-display-lg{font:var(--text-display-lg);letter-spacing:var(--track-display-lg)}
+.u-display-md{font:var(--text-display-md);letter-spacing:var(--track-display-md)}
+.u-headline{font:var(--text-headline);letter-spacing:var(--track-headline)}
+.u-card-title{font:var(--text-card-title);letter-spacing:var(--track-card-title)}
+.u-subhead{font:var(--text-subhead);letter-spacing:var(--track-subhead)}
+.u-body-lg{font:var(--text-body-lg);letter-spacing:var(--track-body-lg)}
+.u-body{font:var(--text-body);letter-spacing:var(--track-body)}
+.u-body-sm{font:var(--text-body-sm);letter-spacing:var(--track-body-sm)}
+.u-caption{font:var(--text-caption);letter-spacing:var(--track-caption)}
+.u-eyebrow{font:var(--text-eyebrow);letter-spacing:var(--track-eyebrow);text-transform:uppercase;color:var(--ink-subtle)}
+.u-mono{font:var(--text-mono);letter-spacing:var(--track-mono)}
+@media (max-width:640px){.u-display-xl{font-size:40px;letter-spacing:-1.4px}.u-display-lg{font-size:34px;letter-spacing:-1px}.u-display-md{font-size:28px;letter-spacing:-0.7px}}

@@ -2,16 +2,19 @@ import { useLiveVideo } from "../hooks/useLiveVideo";
 
 interface Props {
   serial: string | null;
+  className?: string;
 }
 
-export function LiveScreen({ serial }: Props) {
-  const { frameUrl, connected } = useLiveVideo(serial);
+export function LiveScreen({ serial, className }: Props) {
+  const { frameUrl, connected, fps } = useLiveVideo(serial);
 
   return (
-    <div className="live-screen">
+    <div className={className ? `live-screen ${className}` : "live-screen"}>
       <div className="live-screen-header">
         <span className={`status-dot ${connected ? "status-live" : "status-idle"}`} />
-        <span>{serial ? (connected ? "Live" : "Connecting…") : "No device selected"}</span>
+        <span>
+          {serial ? (connected ? `Live${fps > 0 ? ` · ${fps}fps` : ""}` : "Connecting…") : "No device selected"}
+        </span>
       </div>
       <div className="live-screen-frame">
         {frameUrl ? (

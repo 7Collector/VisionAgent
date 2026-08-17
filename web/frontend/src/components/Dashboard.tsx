@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { ApiError, listDevices, listProjects, listRuns, startRun } from "../api";
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import { listProjects, listRuns } from "../api";
+import { useLiveVideo } from "../hooks/useLiveVideo";
 import type { Project, RunSummary } from "../types";
+import { Badge, Card } from "../umbra";
 
 function VerdictBadge({ status, verdict }: { status: string; verdict: string | null }) {
-  const label = status === "running" ? "running" : (verdict ?? "unknown");
+  const label = status === "finished" ? (verdict ?? "unknown") : status;
   return (
     <span className={`verdict-badge verdict-${label}`}>
       <span className="verdict-dot" />
@@ -13,34 +15,58 @@ function VerdictBadge({ status, verdict }: { status: string; verdict: string | n
   );
 }
 
+function ActiveNowThumb({ serial }: { serial: string }) {
+  const { frameUrl } = useLiveVideo(serial);
+  return frameUrl ? (
+    <img className="active-now-thumb" src={frameUrl} alt="" />
+  ) : (
+    <div className="active-now-thumb" />
+  );
+}
+
+function ActiveNowCard({ run, project }: { run: RunSummary; project: Project | undefined }) {
+  return (
+    <Link to={`/app/runs/${run.run_id}`} className="active-now-card">
+      {run.serial ? <ActiveNowThumb serial={run.serial} /> : <div className="active-now-thumb" />}
+      <div className="active-now-body">
+        <div className="active-now-goal">{run.goal}</div>
+        <div className="active-now-meta">
+          {project ? project.name : "Quick run"} · started {new Date(run.started_at * 1000).toLocaleTimeString()}
+        </div>
+      </div>
+      <Badge tone="accent" dot>
+        running
+      </Badge>
+    </Link>
+  );
+}
+
 function ProjectCard({ project, runs }: { project: Project; runs: RunSummary[] }) {
   const latest = runs.find((r) => r.project_id === project.id);
+  const sessionCount = project.workflows.reduce((n, w) => n + w.memory.length, 0);
   return (
-    <Link to={`/app/projects/${project.id}`} className="card project-card">
-      <div className="project-card-title">{project.name}</div>
-      <div className="project-card-mission">{project.long_term_goal}</div>
-      <div className="project-card-meta">
-        <span>{project.memory.length} session{project.memory.length === 1 ? "" : "s"}</span>
-        {latest ? (
-          <VerdictBadge status={latest.status} verdict={latest.verdict} />
-        ) : (
-          <span>Never run</span>
-        )}
-      </div>
+    <Link to={`/app/projects/${project.id}`} className="project-card">
+      <Card interactive>
+        <div className="project-card-title">{project.name}</div>
+        <div className="project-card-mission">
+          {project.workflows.length === 1
+            ? project.workflows[0].goal
+            : `${project.workflows.length} workflows`}
+        </div>
+        <div className="project-card-meta">
+          <span>
+            {sessionCount} session{sessionCount === 1 ? "" : "s"}
+          </span>
+          {latest ? <VerdictBadge status={latest.status} verdict={latest.verdict} /> : <span>Never run</span>}
+        </div>
+      </Card>
     </Link>
   );
 }
 
 export function Dashboard() {
-  const navigate = useNavigate();
   const [projects, setProjects] = useState<Project[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [devices, setDevices] = useState<string[]>([]);
-  const [selectedDevice, setSelectedDevice] = useState<string | null>(null);
-  const [quickGoal, setQuickGoal] = useState("");
-  const [quickApp, setQuickApp] = useState("");
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
     listProjects().then(setProjects).catch(() => {});
@@ -49,27 +75,13 @@ export function Dashboard() {
 
   useEffect(() => {
     refresh();
-    listDevices()
-      .then((list) => {
-        setDevices(list);
-        setSelectedDevice((current) => current ?? list[0] ?? null);
-      })
-      .catch(() => setDevices([]));
+    const interval = setInterval(refresh, 5000);
+    return () => clearInterval(interval);
   }, [refresh]);
 
-  const handleQuickRun = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!quickGoal.trim()) return;
-    setStarting(true);
-    setError(null);
-    try {
-      const response = await startRun({ goal: quickGoal.trim(), device: selectedDevice, app: quickApp.trim() || null });
-      navigate(`/app/runs/${response.run_id}`);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to start run");
-      setStarting(false);
-    }
-  };
+  const active = runs.filter((r) => r.status === "running");
+  const recent = runs.filter((r) => r.status === "finished").slice(0, 3);
+  const projectById = new Map(projects.map((p) => [p.id, p]));
 
   return (
     <>
@@ -78,15 +90,24 @@ export function Dashboard() {
           <h1 className="page-title">Projects</h1>
           <p className="page-subtitle">Standing missions the agent works across many sessions.</p>
         </div>
-        <Link to="/app/projects/new" className="btn btn-primary">
+        <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--md">
           New project
         </Link>
       </div>
 
+      {active.length > 0 && (
+        <div className="active-now-strip">
+          <p className="section-eyebrow">Active now</p>
+          {active.map((run) => (
+            <ActiveNowCard key={run.run_id} run={run} project={run.project_id ? projectById.get(run.project_id) : undefined} />
+          ))}
+        </div>
+      )}
+
       {projects.length === 0 ? (
         <div className="empty-state">
           <p>No projects yet. A project is a long-term goal the agent keeps making progress on, run after run.</p>
-          <Link to="/app/projects/new" className="btn btn-primary">
+          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--md">
             Create your first project
           </Link>
         </div>
@@ -98,65 +119,22 @@ export function Dashboard() {
         </div>
       )}
 
-      <div className="card quick-run-card">
-        <div className="card-title">Quick run</div>
-        <p className="field-hint">A one-off run with no project attached, for a short-lived goal.</p>
-        <form className="form-grid" onSubmit={handleQuickRun}>
-          <div className="field">
-            <label className="field-label" htmlFor="qr-goal">
-              Goal
-            </label>
-            <textarea
-              id="qr-goal"
-              rows={3}
-              placeholder="e.g. log in and verify the profile screen shows the right email"
-              value={quickGoal}
-              onChange={(e) => setQuickGoal(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="qr-device">
-              Device
-            </label>
-            <select id="qr-device" value={selectedDevice ?? ""} onChange={(e) => setSelectedDevice(e.target.value)}>
-              <option value="" disabled>
-                {devices.length ? "Select a device" : "No devices attached"}
-              </option>
-              {devices.map((d) => (
-                <option key={d} value={d}>
-                  {d}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label className="field-label" htmlFor="qr-app">
-              App package (optional)
-            </label>
-            <input
-              id="qr-app"
-              type="text"
-              placeholder="com.example.app"
-              value={quickApp}
-              onChange={(e) => setQuickApp(e.target.value)}
-            />
-          </div>
-          <div className="form-actions">
-            <button type="submit" className="btn btn-secondary" disabled={starting || !selectedDevice || !quickGoal.trim()}>
-              {starting ? "Starting…" : "Start run"}
-            </button>
-            {error && <p className="form-error">{error}</p>}
-          </div>
-        </form>
-      </div>
-
       <div>
-        <div className="card-title">Recent runs</div>
-        {runs.length === 0 ? (
-          <p className="field-hint">No runs yet.</p>
+        <div className="page-header" style={{ marginBottom: "var(--space-md)" }}>
+          <p className="section-eyebrow" style={{ margin: 0 }}>
+            Recent runs
+          </p>
+          {runs.filter((r) => r.status === "finished").length > 3 && (
+            <Link to="/app/runs" className="breadcrumb" style={{ margin: 0 }}>
+              View all →
+            </Link>
+          )}
+        </div>
+        {recent.length === 0 ? (
+          <p className="page-subtitle">No runs yet.</p>
         ) : (
           <ul className="run-list">
-            {runs.slice(0, 10).map((run) => (
+            {recent.map((run) => (
               <li key={run.run_id} className="run-item">
                 <div className="run-item-main">
                   <VerdictBadge status={run.status} verdict={run.verdict} />
@@ -165,14 +143,10 @@ export function Dashboard() {
                   </span>
                 </div>
                 <div className="run-item-meta">
-                  <span>{new Date(run.started_at * 1000).toLocaleString()}</span>
-                  {run.status === "running" ? (
-                    <Link to={`/app/runs/${run.run_id}`}>Watch live ↗</Link>
-                  ) : (
-                    <a href={`/runs/${run.run_id}/report.html`} target="_blank" rel="noreferrer">
-                      Report ↗
-                    </a>
-                  )}
+                  <span className="mono">{new Date(run.started_at * 1000).toLocaleString()}</span>
+                  <a href={`/runs/${run.run_id}/report.html`} target="_blank" rel="noreferrer">
+                    Report ↗
+                  </a>
                 </div>
               </li>
             ))}

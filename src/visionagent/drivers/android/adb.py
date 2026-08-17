@@ -97,13 +97,75 @@ class AdbClient:
         match = re.search(r"mCurrentFocus=.*?\{.*?\s([\w.]+)/([\w.$]+)\}", out)
         return match.group(1) if match else ""
 
-    def list_packages(self) -> list[str]:
-        out = self._run("shell", "pm", "list", "packages").decode("utf-8", errors="replace")
+    def list_packages(self, third_party: bool = False) -> list[str]:
+        args = ["shell", "pm", "list", "packages"]
+        if third_party:
+            args.append("-3")  # only user-installed apps -- excludes the ~800 system packages
+        out = self._run(*args).decode("utf-8", errors="replace")
         return sorted(
             line.split(":", 1)[1].strip()
             for line in out.splitlines()
             if line.startswith("package:")
         )
+
+    _GENERIC_PACKAGE_SEGMENTS = frozenset(
+        {"com", "org", "net", "io", "app", "android", "mobile", "inc", "co", "ltd", "the"}
+    )
+
+    def humanize_package(self, package: str) -> str:
+        """Cheap, local (no adb call) stand-in for a real app label -- e.g.
+        "com.acme.shop.android" -> "Shop". Good enough to make a package list
+        scannable; resolve_label() gets the real label for whichever one is
+        actually selected."""
+        segments = [p for p in package.split(".") if p and p.lower() not in self._GENERIC_PACKAGE_SEGMENTS]
+        if not segments:
+            return package
+        label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", segments[-1])  # camelCase -> spaced words
+        label = label.replace("_", " ").replace("-", " ").strip()
+        return label.title() if label else package
+
+    def resolve_label(self, package: str) -> str:
+        """Best-effort real app label for one package: pulls its APK and
+        reads the label with aapt2 if it's on PATH. Any failure (no aapt2,
+        pull failure, unparseable badging output) degrades to
+        humanize_package rather than raising -- this is a nice-to-have for
+        the app-picker chip, not load-bearing on anything else."""
+        if not is_valid_package_name(package):
+            raise InvalidPackageName(f"invalid package name: {package!r}")
+
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        aapt2 = shutil.which("aapt2")
+        if aapt2 is None:
+            return self.humanize_package(package)
+        try:
+            path_out = self._run("shell", "pm", "path", package).decode("utf-8", errors="replace")
+            match = re.search(r"package:(\S+)", path_out)
+            if not match:
+                return self.humanize_package(package)
+            remote_apk = match.group(1)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                local_apk = Path(tmpdir) / "app.apk"
+                self._run("pull", remote_apk, str(local_apk))
+                if not local_apk.exists():
+                    return self.humanize_package(package)
+                badging = subprocess.run(
+                    [aapt2, "dump", "badging", str(local_apk)],
+                    capture_output=True,
+                    timeout=self.timeout_s,
+                    check=False,
+                )
+                label_match = re.search(
+                    r"application-label:'([^']*)'", badging.stdout.decode("utf-8", errors="replace")
+                )
+                if label_match and label_match.group(1).strip():
+                    return label_match.group(1).strip()
+        except (AdbError, OSError, subprocess.TimeoutExpired):
+            pass
+        return self.humanize_package(package)
 
     # -- input ----------------------------------------------------------------
 

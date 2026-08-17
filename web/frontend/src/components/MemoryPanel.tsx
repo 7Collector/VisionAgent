@@ -1,4 +1,5 @@
 import type { RunRecord } from "../types";
+import { Card } from "../umbra";
 
 interface Props {
   memory: RunRecord[];
@@ -6,10 +7,9 @@ interface Props {
 
 export function MemoryPanel({ memory }: Props) {
   return (
-    <div className="card">
-      <div className="card-title">What sessions have established</div>
+    <Card eyebrow="Memory" title="What sessions have established">
       {memory.length === 0 ? (
-        <p className="field-hint">No sessions yet -- start one to begin building this mission's memory.</p>
+        <p className="u-hint">No sessions yet -- start one to begin building this workflow's memory.</p>
       ) : (
         <div className="memory-list">
           {[...memory].reverse().map((record) => (
@@ -19,9 +19,7 @@ export function MemoryPanel({ memory }: Props) {
                 {record.verdict}
               </span>
               <div className="memory-record-summary">{record.summary}</div>
-              {record.notes.length > 0 && (
-                <div className="memory-record-notes">{record.notes.join(" · ")}</div>
-              )}
+              {record.notes.length > 0 && <div className="memory-record-notes">{record.notes.join(" · ")}</div>}
               {record.findings.length > 0 && (
                 <div className="memory-record-notes">
                   {record.findings.length} finding{record.findings.length === 1 ? "" : "s"}
@@ -31,6 +29,6 @@ export function MemoryPanel({ memory }: Props) {
           ))}
         </div>
       )}
-    </div>
+    </Card>
   );
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -22,12 +23,25 @@ class FakeRunner:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.packages = ["com.example.app", "com.android.settings"]
+        self.pm_paths: dict[str, str] = {}
 
     def __call__(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
         self.calls.append(args)
+        if args[3] == "pull":
+            # `adb -s <serial> pull <remote> <local>` -- not a `shell` command,
+            # so it doesn't go through the shell_args branch below. Actually
+            # write the local destination so callers' Path.exists() checks
+            # see a real (fake) pulled file.
+            Path(args[5]).write_bytes(b"fake-apk-bytes")
+            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
         shell_args = args[4:]  # strip [adb_path, "-s", serial, "shell"]
         if shell_args[:2] == ["pm", "list"]:
             out = "\n".join(f"package:{p}" for p in self.packages).encode()
+            return subprocess.CompletedProcess(args, 0, stdout=out, stderr=b"")
+        if shell_args[:2] == ["pm", "path"]:
+            package = shell_args[2]
+            remote = self.pm_paths.get(package)
+            out = f"package:{remote}".encode() if remote else b""
             return subprocess.CompletedProcess(args, 0, stdout=out, stderr=b"")
         if shell_args[:2] == ["wm", "size"]:
             return subprocess.CompletedProcess(args, 0, stdout=b"Physical size: 1080x2400", stderr=b"")
@@ -162,3 +176,64 @@ class TestNoShellEscapeHatch:
         client = AdbClient(serial="s", runner=failing)
         with pytest.raises(AdbError, match="device offline"):
             client.screencap()
+
+
+class TestPackagesForAppPicker:
+    def test_list_packages_third_party_adds_dash_3_flag(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.list_packages(third_party=True)
+        call = next(c for c in runner.calls if c[4:6] == ["pm", "list"])
+        assert call[4:7] == ["pm", "list", "packages"]
+        assert "-3" in call
+
+    def test_list_packages_default_omits_dash_3_flag(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.list_packages()
+        call = next(c for c in runner.calls if c[4:6] == ["pm", "list"])
+        assert "-3" not in call
+
+    @pytest.mark.parametrize(
+        ("package", "expected"),
+        [
+            ("com.acme.shop", "Shop"),
+            ("com.acme.shopping.android", "Shopping"),
+            ("org.mycompany.fancyApp", "Fancy App"),
+            ("io.example.my_cool_app", "My Cool App"),
+        ],
+    )
+    def test_humanize_package(self, client: AdbClient, package: str, expected: str) -> None:
+        assert client.humanize_package(package) == expected
+
+    def test_humanize_package_falls_back_to_raw_id_when_everything_is_generic(self, client: AdbClient) -> None:
+        assert client.humanize_package("com.app") == "com.app"
+
+    def test_resolve_label_rejects_invalid_package_before_touching_subprocess(
+        self, client: AdbClient, runner: FakeRunner
+    ) -> None:
+        with pytest.raises(InvalidPackageName):
+            client.resolve_label("com.x; rm -rf /")
+        assert runner.calls == []
+
+    def test_resolve_label_falls_back_when_aapt2_not_on_path(
+        self, client: AdbClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        assert client.resolve_label("com.acme.shop") == client.humanize_package("com.acme.shop")
+
+    def test_resolve_label_falls_back_when_pm_path_has_no_match(
+        self, client: AdbClient, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/aapt2")
+        # runner.pm_paths has no entry for this package -> `pm path` returns empty
+        assert client.resolve_label("com.acme.shop") == client.humanize_package("com.acme.shop")
+
+    def test_resolve_label_reads_real_label_from_aapt2_badging(
+        self, client: AdbClient, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner.pm_paths["com.acme.shop"] = "/data/app/com.acme.shop/base.apk"
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/aapt2")
+        monkeypatch.setattr(
+            "subprocess.run",
+            lambda *a, **k: subprocess.CompletedProcess(
+                a[0], 0, stdout=b"application-label:'Acme Shop'\n", stderr=b""
+            ),
+        )
+        assert client.resolve_label("com.acme.shop") == "Acme Shop"

@@ -1,18 +1,22 @@
 import { Link } from "react-router-dom";
+import { Icon } from "../umbra";
 import "./Landing.css";
 
 const FEATURES = [
   {
+    icon: "route",
     title: "Missions, not one-shot runs",
-    body: "Give a project a long-term goal once. Every session picks up the plan, notes, and findings the last one left behind instead of starting over.",
+    body: "Give a workflow a long-term goal once. Every session picks up the plan, notes, and findings the last one left behind.",
   },
   {
+    icon: "smartphone",
     title: "A real device, real signal",
-    body: "The agent sees an actual screenshot and UI hierarchy on every turn, and acts through the same taps, scrolls, and text input a person would use.",
+    body: "The agent sees an actual screenshot and UI hierarchy every turn, and acts through the same taps and scrolls a person would use.",
   },
   {
+    icon: "shield-check",
     title: "Safety by construction",
-    body: "There is no shell access anywhere in the loop. Every action is a named, validated operation — packages allowlisted, coordinates clamped, keys enum-checked.",
+    body: "No shell access anywhere in the loop. Every action is a named, validated operation -- packages allowlisted, coordinates clamped, keys enum-checked.",
   },
 ];
 
@@ -25,61 +29,69 @@ export function Landing() {
           VisionAgent
         </Link>
         <div className="landing-nav-actions">
-          <Link to="/app" className="btn btn-secondary">
-            Sign in
+          <Link to="/app" className="u-btn u-btn--tertiary u-btn--sm">
+            Console
           </Link>
-          <Link to="/app/projects/new" className="btn btn-primary">
-            Get started
+          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--sm">
+            Start a project
           </Link>
         </div>
       </nav>
 
       <section className="landing-section hero">
-        <span className="eyebrow">Autonomous UI testing</span>
-        <h1 className="hero-title">Ship native apps with confidence</h1>
-        <p className="hero-subhead">
-          VisionAgent drives a real device through your app the way a careful tester would — exploring, verifying, and
-          filing findings against a goal you describe in plain language. No scripts to maintain.
+        <span className="u-eyebrow">Autonomous UI testing</span>
+        <h1 className="u-display-lg hero-title">Ship native apps with confidence</h1>
+        <p className="u-body-lg hero-subhead">
+          VisionAgent drives a real device through your app the way a careful tester would -- exploring, verifying,
+          and filing findings against a goal you describe in plain language. Regressions block the report, not the
+          customer.
         </p>
         <div className="hero-actions">
-          <Link to="/app/projects/new" className="btn btn-primary">
+          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--lg">
             Start a project
           </Link>
-          <Link to="/app" className="btn btn-secondary">
+          <Link to="/app" className="u-btn u-btn--secondary u-btn--lg">
             View dashboard
           </Link>
         </div>
 
-        <div className="mockup-panel">
-          <div className="mockup-device">
-            <div className="mockup-device-bar w-60" />
-            <div className="mockup-device-bar w-40" />
-            <div className="mockup-device-block" />
-          </div>
-          <div className="mockup-timeline">
-            <div className="mockup-timeline-row">
-              <span className="mockup-timeline-dot accent" />
-              <span className="mockup-timeline-text">
-                <strong>update_plan</strong> &mdash; decomposed mission into 4 steps
+        <div className="hero-mockup u-card u-card--screenshot">
+          <div className="mockup-window">
+            <div className="mockup-window-bar">
+              <span className="mockup-window-title">Checkout flow · Acme Shopping</span>
+              <span className="u-badge u-badge--accent">
+                <span className="u-badge__dot" />
+                running
               </span>
             </div>
-            <div className="mockup-timeline-row">
-              <span className="mockup-timeline-dot accent" />
-              <span className="mockup-timeline-text">
-                <strong>tap</strong> element 12 &mdash; "Apply promo code"
-              </span>
-            </div>
-            <div className="mockup-timeline-row">
-              <span className="mockup-timeline-dot pass" />
-              <span className="mockup-timeline-text">
-                <strong>report_finding</strong> &mdash; promo field silently no-ops on invalid codes
-              </span>
-            </div>
-            <div className="mockup-timeline-row">
-              <span className="mockup-timeline-dot pass" />
-              <span className="mockup-timeline-text">
-                <strong>finish</strong> &mdash; pass, checkout reachable end to end
-              </span>
+            <div className="mockup-window-body">
+              <div className="mockup-device">
+                <div className="mockup-device-bar" style={{ width: "60%" }} />
+                <div className="mockup-device-bar" style={{ width: "40%" }} />
+                <div className="mockup-device-block" />
+              </div>
+              <div className="mockup-feed">
+                <div className="mockup-turn">
+                  <p className="mockup-turn-text">
+                    Shipping form is visible now. Typing the address fields one by one.
+                  </p>
+                  <div className="mockup-chip-row">
+                    <span className="mockup-chip">type · street</span>
+                    <span className="mockup-chip">type · zip</span>
+                  </div>
+                  <div className="mockup-finding">
+                    <Icon name="alert-triangle" size={12} />
+                    Zip field accepts letters with no validation error
+                  </div>
+                </div>
+                <div className="mockup-turn">
+                  <p className="mockup-turn-text">Reached the review screen. Total matches the cart -- placing the order.</p>
+                  <div className="mockup-chip-row">
+                    <span className="mockup-chip">tap · "Place order"</span>
+                    <span className="mockup-chip">finish · pass</span>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -87,24 +99,25 @@ export function Landing() {
 
       <section className="landing-section">
         <div className="section-head">
-          <span className="eyebrow">How it works</span>
-          <h2 className="section-title">One mission, many sessions</h2>
+          <span className="u-eyebrow">How it works</span>
+          <h2 className="u-headline section-title">One mission, many sessions</h2>
         </div>
         <div className="feature-grid">
           {FEATURES.map((f) => (
-            <div className="card" key={f.title}>
+            <div className="u-card feature-card" key={f.title}>
+              <Icon name={f.icon} size={18} className="feature-card-icon" />
               <div className="feature-card-title">{f.title}</div>
-              <p className="feature-card-body">{f.body}</p>
+              <p className="u-body-sm feature-card-body">{f.body}</p>
             </div>
           ))}
         </div>
       </section>
 
       <section className="landing-section">
-        <div className="cta-banner">
-          <h2>Give it a goal. Watch it work.</h2>
-          <p className="feature-card-body">Set up a project and start your first session in under a minute.</p>
-          <Link to="/app/projects/new" className="btn btn-primary">
+        <div className="cta-banner u-card u-card--featured">
+          <h2 className="u-headline">Give it a goal. Watch it work.</h2>
+          <p className="u-body-sm feature-card-body">Set up a project and start your first session in under a minute.</p>
+          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--md">
             Start a project
           </Link>
         </div>
@@ -115,7 +128,7 @@ export function Landing() {
           <span className="brand-mark" />
           VisionAgent
         </span>
-        <span>Internal testing tool.</span>
+        <span className="u-caption">Internal testing tool.</span>
       </footer>
     </div>
   );

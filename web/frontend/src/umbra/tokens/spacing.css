@@ -1,0 +1,5 @@
+:root{
+--space-xxs:4px;--space-xs:8px;--space-sm:12px;--space-md:16px;--space-lg:24px;--space-xl:32px;--space-xxl:48px;--space-3xl:64px;--space-section:96px;
+--container-max:1200px;--container-wide:1360px;--container-prose:680px;--gutter:24px;
+--control-height-sm:28px;--control-height:32px;--control-height-lg:40px;--tap-min:44px;
+}

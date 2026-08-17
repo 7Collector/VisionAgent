@@ -1,30 +1,44 @@
-import type { Credential, Project, RunDetail, RunSummary } from "./types";
+import type { AppPackage, Credential, Project, RunDetail, RunStatus, RunSummary, Workflow } from "./types";
 
 export interface StartRunRequest {
-  // Required unless project_id is given (the project's long_term_goal is
-  // used as the default -- see RunManager.start's effective_goal).
+  // Required unless project_id resolves to a project with a workflow (that
+  // workflow's goal is used -- see RunManager.start's effective_goal).
   goal?: string | null;
   device?: string | null;
   app?: string | null;
   max_turns?: number | null;
   project_id?: string | null;
+  workflow_id?: string | null;
 }
 
 export interface StartRunResponse {
   run_id: string;
+  status: RunStatus;
+  queue_position: number | null;
 }
 
 export interface ProjectCreateRequest {
   name: string;
-  long_term_goal: string;
+  workflow_name?: string;
+  workflow_goal: string;
+  workflow_instructions?: string;
   app_package?: string;
-  instructions?: string;
   credentials?: Credential[];
   device_serial?: string | null;
   max_turns?: number | null;
 }
 
-export type ProjectUpdateRequest = Partial<ProjectCreateRequest>;
+export type ProjectUpdateRequest = Partial<
+  Pick<ProjectCreateRequest, "name" | "app_package" | "credentials" | "device_serial" | "max_turns">
+>;
+
+export interface WorkflowCreateRequest {
+  name: string;
+  goal: string;
+  instructions?: string;
+}
+
+export type WorkflowUpdateRequest = Partial<WorkflowCreateRequest>;
 
 class ApiError extends Error {
   status: number;
@@ -54,8 +68,14 @@ export function listDevices(): Promise<string[]> {
   return request("/api/devices");
 }
 
-export function listPackages(serial: string): Promise<string[]> {
+export function listPackages(serial: string): Promise<AppPackage[]> {
   return request(`/api/packages?serial=${encodeURIComponent(serial)}`);
+}
+
+export function resolvePackageLabel(serial: string, packageId: string): Promise<AppPackage> {
+  return request(
+    `/api/packages/${encodeURIComponent(packageId)}/label?serial=${encodeURIComponent(serial)}`
+  );
 }
 
 export function listRuns(): Promise<RunSummary[]> {
@@ -70,6 +90,17 @@ export function startRun(req: StartRunRequest): Promise<StartRunResponse> {
   return request("/api/runs", {
     method: "POST",
     body: JSON.stringify(req),
+  });
+}
+
+export function cancelRun(runId: string): Promise<void> {
+  return request(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+}
+
+export function sendRunMessage(runId: string, text: string): Promise<void> {
+  return request(`/api/runs/${encodeURIComponent(runId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
   });
 }
 
@@ -99,8 +130,43 @@ export function deleteProject(projectId: string): Promise<void> {
   return request(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
 }
 
+export function createWorkflow(projectId: string, req: WorkflowCreateRequest): Promise<Project> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/workflows`, {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function updateWorkflow(
+  projectId: string,
+  workflowId: string,
+  req: WorkflowUpdateRequest
+): Promise<Project> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(req),
+  });
+}
+
+export function deleteWorkflow(projectId: string, workflowId: string): Promise<void> {
+  return request(`/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}`, {
+    method: "DELETE",
+  });
+}
+
 export function listProjectRuns(projectId: string): Promise<RunSummary[]> {
   return request(`/api/projects/${encodeURIComponent(projectId)}/runs`);
+}
+
+export function listWorkflowRuns(projectId: string, workflowId: string): Promise<RunSummary[]> {
+  return request(
+    `/api/projects/${encodeURIComponent(projectId)}/workflows/${encodeURIComponent(workflowId)}/runs`
+  );
+}
+
+export function extractWorkflow(project: Project, workflowId: string | null | undefined): Workflow | null {
+  if (!workflowId) return project.workflows[0] ?? null;
+  return project.workflows.find((w) => w.id === workflowId) ?? project.workflows[0] ?? null;
 }
 
 export { ApiError };

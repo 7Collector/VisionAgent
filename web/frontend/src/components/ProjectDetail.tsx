@@ -1,12 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import { ApiError, deleteProject, getProject, listProjectRuns, startRun, updateProject } from "../api";
-import type { Project, RunSummary } from "../types";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import {
+  ApiError,
+  createWorkflow,
+  deleteProject,
+  deleteWorkflow,
+  getProject,
+  listWorkflowRuns,
+  startRun,
+  updateProject,
+  updateWorkflow,
+} from "../api";
+import type { Project, RunSummary, Workflow } from "../types";
+import { Dialog } from "../umbra";
 import { MemoryPanel } from "./MemoryPanel";
 import { ProjectForm, type ProjectFormValues } from "./ProjectForm";
+import { WorkflowForm, type WorkflowFormValues } from "./WorkflowForm";
+import { WorkflowTabs } from "./WorkflowTabs";
 
 export function ProjectDetail() {
   const { projectId } = useParams<{ projectId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const [project, setProject] = useState<Project | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -14,28 +28,43 @@ export function ProjectDetail() {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const [addingWorkflow, setAddingWorkflow] = useState(false);
 
-  const refresh = useCallback(() => {
+  const activeWorkflowId = searchParams.get("workflow") ?? project?.workflows[0]?.id ?? "";
+  const activeWorkflow: Workflow | undefined = project?.workflows.find((w) => w.id === activeWorkflowId);
+
+  const refreshProject = useCallback(() => {
     if (!projectId) return;
     getProject(projectId)
-      .then(setProject)
+      .then((p) => {
+        setProject(p);
+        if (!searchParams.get("workflow") && p.workflows[0]) {
+          setSearchParams({ workflow: p.workflows[0].id }, { replace: true });
+        }
+      })
       .catch(() => setNotFound(true));
-    listProjectRuns(projectId)
-      .then(setRuns)
-      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  useEffect(refresh, [refresh]);
+  useEffect(refreshProject, [refreshProject]);
 
-  const activeRun = runs.find((r) => r.status === "running");
+  useEffect(() => {
+    if (!projectId || !activeWorkflowId) return;
+    listWorkflowRuns(projectId, activeWorkflowId)
+      .then(setRuns)
+      .catch(() => {});
+  }, [projectId, activeWorkflowId]);
 
-  const handleSave = async (values: ProjectFormValues) => {
+  const activeRun = runs.find((r) => r.status === "running" || r.status === "queued");
+
+  const handleSelectWorkflow = (id: string) => setSearchParams({ workflow: id });
+
+  const handleSaveProject = async (values: ProjectFormValues) => {
     if (!projectId) return;
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateProject(projectId, values);
-      setProject(updated);
+      setProject(await updateProject(projectId, values));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to save project");
     } finally {
@@ -43,19 +72,58 @@ export function ProjectDetail() {
     }
   };
 
-  const handleDelete = async () => {
+  const handleSaveWorkflow = async (values: WorkflowFormValues) => {
+    if (!projectId || !activeWorkflow) return;
+    setSaving(true);
+    setError(null);
+    try {
+      setProject(await updateWorkflow(projectId, activeWorkflow.id, values));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to save workflow");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddWorkflow = async (values: WorkflowFormValues) => {
     if (!projectId) return;
-    if (!window.confirm("Delete this project? Its mission memory will be lost. Past runs stay on disk.")) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await createWorkflow(projectId, values);
+      setProject(updated);
+      const created = updated.workflows[updated.workflows.length - 1];
+      setSearchParams({ workflow: created.id });
+      setAddingWorkflow(false);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to add workflow");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteWorkflow = async () => {
+    if (!projectId || !activeWorkflow || !project) return;
+    if (project.workflows.length <= 1) return;
+    if (!window.confirm(`Delete workflow "${activeWorkflow.name}"? Its memory will be lost.`)) return;
+    const updated = await deleteWorkflow(projectId, activeWorkflow.id).then(() => getProject(projectId));
+    setProject(updated);
+    setSearchParams({ workflow: updated.workflows[0].id });
+  };
+
+  const handleDeleteProject = async () => {
+    if (!projectId) return;
+    if (!window.confirm("Delete this project? All of its workflows and mission memory will be lost. Past runs stay on disk.")) return;
     await deleteProject(projectId);
     navigate("/app");
   };
 
   const handleStartSession = async () => {
-    if (!projectId) return;
+    if (!projectId || !activeWorkflow) return;
     setStarting(true);
     setError(null);
     try {
-      const response = await startRun({ project_id: projectId });
+      const response = await startRun({ project_id: projectId, workflow_id: activeWorkflow.id });
       navigate(`/app/runs/${response.run_id}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to start run");
@@ -67,7 +135,7 @@ export function ProjectDetail() {
     return (
       <div className="empty-state">
         <p>Project not found.</p>
-        <Link to="/app" className="btn btn-secondary">
+        <Link to="/app" className="u-btn u-btn--secondary u-btn--md">
           Back to projects
         </Link>
       </div>
@@ -75,8 +143,10 @@ export function ProjectDetail() {
   }
 
   if (!project) {
-    return <p className="field-hint">Loading…</p>;
+    return <p className="u-hint">Loading…</p>;
   }
+
+  const sessionCount = activeWorkflow?.memory.length ?? 0;
 
   return (
     <>
@@ -86,46 +156,77 @@ export function ProjectDetail() {
             ← Projects
           </Link>
           <h1 className="page-title">{project.name}</h1>
-          <p className="page-subtitle">{project.memory.length} session{project.memory.length === 1 ? "" : "s"} so far</p>
+          <p className="page-subtitle">
+            {sessionCount} session{sessionCount === 1 ? "" : "s"} on this workflow
+          </p>
         </div>
         {activeRun ? (
-          <Link to={`/app/runs/${activeRun.run_id}`} className="btn btn-primary">
-            Watch run in progress ↗
+          <Link to={`/app/runs/${activeRun.run_id}`} className="u-btn u-btn--primary u-btn--md">
+            {activeRun.status === "queued" ? "View queued run" : "Watch run in progress"} ↗
           </Link>
         ) : (
-          <button className="btn btn-primary" onClick={handleStartSession} disabled={starting}>
+          <button
+            className="u-btn u-btn--primary u-btn--md"
+            onClick={handleStartSession}
+            disabled={starting || !activeWorkflow}
+          >
             {starting ? "Starting…" : "Start session"}
           </button>
         )}
       </div>
 
+      <WorkflowTabs
+        workflows={project.workflows}
+        activeId={activeWorkflowId}
+        onSelect={handleSelectWorkflow}
+        onAdd={() => setAddingWorkflow(true)}
+      />
+
       <div className="project-detail-layout">
         <div className="project-detail-main">
+          {activeWorkflow && (
+            <div style={{ marginBottom: "var(--space-lg)" }}>
+              <WorkflowForm
+                key={activeWorkflow.id}
+                initial={activeWorkflow}
+                submitLabel="Save workflow"
+                submitting={saving}
+                error={error}
+                onSubmit={handleSaveWorkflow}
+                secondaryAction={
+                  project.workflows.length > 1
+                    ? { label: "Delete workflow", onClick: handleDeleteWorkflow, danger: true }
+                    : undefined
+                }
+              />
+            </div>
+          )}
           <ProjectForm
             initial={project}
-            submitLabel="Save changes"
+            submitLabel="Save project settings"
             submitting={saving}
-            error={error}
-            onSubmit={handleSave}
-            secondaryAction={{ label: "Delete project", onClick: handleDelete, danger: true }}
+            onSubmit={handleSaveProject}
+            secondaryAction={{ label: "Delete project", onClick: handleDeleteProject, danger: true }}
           />
         </div>
 
         <div className="project-detail-side">
-          <MemoryPanel memory={project.memory} />
+          <MemoryPanel memory={activeWorkflow?.memory ?? []} />
 
-          <div className="card">
-            <div className="card-title">Run history</div>
+          <div className="u-card">
+            <div className="u-card__eyebrow">Run history</div>
             {runs.length === 0 ? (
-              <p className="field-hint">No runs yet.</p>
+              <p className="u-hint">No runs yet.</p>
             ) : (
               <ul className="run-list">
                 {runs.map((run) => (
                   <li key={run.run_id} className="run-item">
                     <div className="run-item-main">
-                      <span className={`verdict-badge verdict-${run.status === "running" ? "running" : run.verdict}`}>
+                      <span
+                        className={`verdict-badge verdict-${run.status === "finished" ? run.verdict : run.status}`}
+                      >
                         <span className="verdict-dot" />
-                        {run.status === "running" ? "running" : run.verdict}
+                        {run.status === "finished" ? run.verdict : run.status}
                       </span>
                     </div>
                     <div className="run-item-meta">
@@ -139,6 +240,12 @@ export function ProjectDetail() {
           </div>
         </div>
       </div>
+
+      {addingWorkflow && (
+        <Dialog title="Add workflow" onClose={() => setAddingWorkflow(false)}>
+          <WorkflowForm submitLabel="Add workflow" submitting={saving} error={error} onSubmit={handleAddWorkflow} />
+        </Dialog>
+      )}
     </>
   );
 }

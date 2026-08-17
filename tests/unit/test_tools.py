@@ -106,7 +106,7 @@ class TestRegistry:
         registry = default_registry()
         names = [d["name"] for d in registry.declarations()]
         assert len(names) == len(set(names))
-        assert {"tap", "input_text", "scroll", "press_key", "get_ui_hierarchy",
+        assert {"tap", "input_text", "scroll", "scroll_to_end", "press_key", "get_ui_hierarchy",
                 "list_packages", "launch_app", "stop_app", "restart_app",
                 "report_finding", "finish", "update_plan", "remember"} <= set(names)
 
@@ -153,6 +153,60 @@ class TestInteractionTools:
         registry = default_registry()
         result = registry.dispatch("scroll", {"direction": "diagonal"}, ctx)
         assert not result.ok
+
+    def test_scroll_to_end_invalid_direction_rejected(self, ctx: ToolContext) -> None:
+        registry = default_registry()
+        result = registry.dispatch("scroll_to_end", {"direction": "diagonal"}, ctx)
+        assert not result.ok
+
+    def test_scroll_to_end_stops_once_hierarchy_stabilizes(self, ctx: ToolContext) -> None:
+        # ui_tree() returns the same constant tree on every read, so the very
+        # first settled read already differs from ctx.tree (from make_tree())
+        # once, then repeats -- scroll_to_end should stop after 2 scrolls.
+        driver = FakeDriver()
+        ctx.driver = driver
+        registry = default_registry()
+        result = registry.dispatch("scroll_to_end", {"direction": "down"}, ctx)
+        assert result.ok
+        assert "reached the end" in result.message
+        assert [c for c in driver.calls if c[0] == "scroll"] == [
+            ("scroll", (ScrollDirection.DOWN, 540, 1200)),
+            ("scroll", (ScrollDirection.DOWN, 540, 1200)),
+        ]
+
+    def test_scroll_to_end_hits_safety_cap_when_content_never_stabilizes(
+        self, ctx: ToolContext
+    ) -> None:
+        class EverChangingDriver(FakeDriver):
+            """ui_tree() advances to a new, distinct hierarchy every *pair* of
+            reads, so each wait_for_settle() call converges immediately but
+            never repeats across scroll_to_end's own iterations."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self._reads = 0
+
+            def ui_tree(self) -> UiTree:
+                stage = self._reads // 2
+                self._reads += 1
+                return UiTree(
+                    nodes=[
+                        UiNode(
+                            element_id=1,
+                            class_name="x",
+                            text=f"stage-{stage}",
+                            bounds=Rect(left=0, top=0, right=1, bottom=1),
+                        )
+                    ]
+                )
+
+        driver = EverChangingDriver()
+        ctx.driver = driver
+        registry = default_registry()
+        result = registry.dispatch("scroll_to_end", {"direction": "down"}, ctx)
+        assert result.ok
+        assert "safety cap" in result.message
+        assert len([c for c in driver.calls if c[0] == "scroll"]) == 12
 
     def test_press_key_invalid_key_rejected(self, ctx: ToolContext) -> None:
         registry = default_registry()

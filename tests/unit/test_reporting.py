@@ -21,6 +21,15 @@ def make_result() -> SessionResult:
         ),
         TraceEntry(
             index=1,
+            tool_name="report_finding",
+            args={"severity": "high", "summary": "found a bug", "detail": "details here"},
+            result_ok=True,
+            result_message="",
+            ui_hierarchy_digest="abc123",
+            timestamp=1.5,
+        ),
+        TraceEntry(
+            index=2,
             tool_name="finish",
             args={"verdict": "pass", "summary": "worked"},
             result_ok=True,
@@ -29,7 +38,7 @@ def make_result() -> SessionResult:
             timestamp=2.0,
         ),
     ]
-    frames = [b"\xff\xd8fake-jpeg-bytes", None]
+    frames = [b"\xff\xd8fake-jpeg-bytes", None, None]
     return SessionResult(
         outcome=RunOutcome(verdict=Verdict.PASS, summary="worked"),
         findings=[Finding(severity=Severity.HIGH, summary="found a bug", detail="details here")],
@@ -63,7 +72,7 @@ def test_trace_writer_writes_run_json_and_frame(tmp_path) -> None:
     assert payload["trace"][0]["frame"] == "frames/0000_tap.jpg"
     assert payload["trace"][1]["frame"] is None
     assert (run_dir / "frames" / "0000_tap.jpg").read_bytes() == b"\xff\xd8fake-jpeg-bytes"
-    assert not (run_dir / "frames" / "0001_finish.jpg").exists()
+    assert not (run_dir / "frames" / "0002_finish.jpg").exists()
 
 
 def test_render_html_embeds_frames_as_base64_and_is_self_contained(tmp_path) -> None:

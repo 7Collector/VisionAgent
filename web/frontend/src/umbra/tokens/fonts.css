@@ -1,0 +1,4 @@
+/* Geist Sans + Geist Mono, served from Google Fonts.
+   No font binaries were provided with the brief; these are the specified open substitutes. */
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@100..900&family=Geist+Mono:wght@100..900&display=swap");
+:root{--font-display:"Geist","SF Pro Display",-apple-system,system-ui,"Segoe UI",sans-serif;--font-text:"Geist","SF Pro Text",-apple-system,system-ui,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace}

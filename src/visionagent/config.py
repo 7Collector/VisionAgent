@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VISIONAGENT_", env_file=".env", extra="ignore")
 
-    model: str = "gemini-3.1-flash-live-preview"
+    model: str = "gemini-3.6-flash"
     adb_path: str = "adb"
     max_turns: int = 120
     turn_timeout_s: int = 1800

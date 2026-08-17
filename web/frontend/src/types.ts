@@ -5,7 +5,8 @@ export type RunEventType =
   | "tool_call_finished"
   | "finding"
   | "plan_updated"
-  | "run_finished";
+  | "run_finished"
+  | "user_message";
 
 export interface RunEvent {
   type: RunEventType;
@@ -13,32 +14,28 @@ export interface RunEvent {
   data: Record<string, unknown>;
 }
 
-export type RunStatus = "running" | "finished";
+export type RunStatus = "running" | "queued" | "finished";
 export type Verdict = "pass" | "fail" | "inconclusive";
 
 export interface RunSummary {
   run_id: string;
   project_id: string | null;
+  workflow_id: string | null;
   goal: string;
   status: RunStatus;
   verdict: Verdict | null;
   started_at: number;
   finished_at: number | null;
+  queue_position?: number | null;
+  serial?: string | null;
 }
+
+export type Severity = "low" | "medium" | "high" | "critical";
 
 export interface Finding {
-  severity: "low" | "medium" | "high" | "critical";
+  severity: Severity;
   summary: string;
   detail: string;
-}
-
-export interface TimelineEntry {
-  index: number;
-  toolName: string;
-  args?: Record<string, unknown>;
-  ok?: boolean;
-  message?: string;
-  frame?: string | null; // base64 jpeg
 }
 
 export type PlanStepStatus = "pending" | "active" | "done" | "blocked";
@@ -63,18 +60,26 @@ export interface RunRecord {
   plan: PlanStep[];
 }
 
+export interface Workflow {
+  id: string;
+  name: string;
+  goal: string;
+  instructions: string;
+  memory: RunRecord[];
+  created_at: number;
+  updated_at: number;
+}
+
 export interface Project {
   id: string;
   name: string;
-  long_term_goal: string;
   app_package: string;
-  instructions: string;
   credentials: Credential[];
   device_serial: string | null;
   max_turns: number | null;
   created_at: number;
   updated_at: number;
-  memory: RunRecord[];
+  workflows: Workflow[];
 }
 
 export interface DeviceInfo {
@@ -99,15 +104,20 @@ export interface TraceEntry {
   result_message: string;
   ui_hierarchy_digest: string;
   timestamp: number;
+  step: number;
+  preceding_text: string;
+  no_visible_change: boolean;
+  hint: string;
   frame: string | null;
 }
 
 export interface RunDetail {
   run_id: string;
   project_id: string | null;
+  workflow_id: string | null;
   goal: string;
   status: RunStatus;
-  serial?: string; // present while status is "running"; use device.serial once finished
+  serial?: string; // present while status is "running"/"queued"; use device.serial once finished
   model?: string;
   device?: DeviceInfo;
   started_at: number;
@@ -118,4 +128,10 @@ export interface RunDetail {
   aborted_reason?: string | null;
   tool_calls_used?: number;
   trace?: TraceEntry[];
+  queue_position?: number | null;
+}
+
+export interface AppPackage {
+  package_id: string;
+  label: string;
 }
