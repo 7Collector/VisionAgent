@@ -20,6 +20,7 @@ from visionagent.core.models import (
 )
 from visionagent.core.projects import PlanStep, Project, Workflow, render_brief
 from visionagent.core.tools.registry import ToolContext, ToolRegistry, default_registry
+from visionagent.llm.client import LLMRequestFailed
 from visionagent.llm.gemini import GeminiClient, GeminiRequestFailed, Turn
 
 logger = logging.getLogger(__name__)
@@ -327,11 +328,14 @@ class AgentSession:
         turn: Turn | None = None
         try:
             async with client:
-                self._current_tree = self.driver.wait_for_settle(
-                    self.settle_poll_interval_s, self.settle_max_wait_s
-                )
+                _loop = asyncio.get_running_loop()
+
+                def _initial_settle_and_frame() -> tuple[UiTree, bytes]:
+                    tree = self.driver.wait_for_settle(self.settle_poll_interval_s, self.settle_max_wait_s)
+                    return tree, self.frame_source.capture()
+
+                self._current_tree, initial_frame = await _loop.run_in_executor(None, _initial_settle_and_frame)
                 self._last_digest = self._current_tree.digest()
-                initial_frame = self.frame_source.capture()
                 brief = render_brief(self.project, self.workflow) if self.project and self.workflow else None
                 await client.send_goal(goal, initial_frame, self._current_tree.render(), brief=brief)
 
@@ -346,8 +350,8 @@ class AgentSession:
                     ),
                     timeout=remaining,
                 )
-        except GeminiRequestFailed as e:
-            aborted_reason = f"Gemini request could not be completed: {e}"
+        except (GeminiRequestFailed, LLMRequestFailed) as e:
+            aborted_reason = f"LLM request could not be completed: {e}"
         except TimeoutError:
             aborted_reason = f"Run exceeded the {self.turn_timeout_s}s timeout"
         except _MaxTurnsExceeded:
@@ -511,10 +515,13 @@ class AgentSession:
         frame: bytes | None = None
         no_visible_change = False
         if name in _ACTION_TOOLS and result.ok:
-            self._current_tree = self.driver.wait_for_settle(
-                self.settle_poll_interval_s, self.settle_max_wait_s
-            )
-            frame = self.frame_source.capture()
+            _loop = asyncio.get_running_loop()
+
+            def _settle_and_cap() -> tuple[UiTree, bytes]:
+                tree = self.driver.wait_for_settle(self.settle_poll_interval_s, self.settle_max_wait_s)
+                return tree, self.frame_source.capture()
+
+            self._current_tree, frame = await _loop.run_in_executor(None, _settle_and_cap)
             no_visible_change = self._current_tree.digest() == pre_digest
 
         if name in ("scroll", "scroll_to_end") and result.ok:

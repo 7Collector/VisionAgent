@@ -680,6 +680,87 @@
 
 /* -- live run view ------------------------------------------------------------ */
 
+/* At-a-glance strip under the run title: elapsed clock, action/finding
+   counters, model + device. */
+.run-stats-strip {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-lg);
+  padding: var(--space-sm) var(--space-md);
+  margin-bottom: var(--space-lg);
+  background: var(--surface-1);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  width: fit-content;
+}
+
+.run-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.run-stat-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-default);
+}
+
+.run-stat-value--soft {
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--ink-tertiary);
+  line-height: 21px;
+}
+
+.run-stat--accent .run-stat-value {
+  color: var(--accent);
+}
+
+.run-stat-label {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid transparent;
+}
+
+.device-chip--online {
+  color: var(--ink-subtle);
+  background: var(--surface-2);
+}
+
+.device-chip--online .verdict-dot {
+  background: var(--accent);
+}
+
+.device-chip--offline {
+  color: var(--ink-tertiary);
+  background: var(--surface-1);
+}
+
+.device-chip--offline .verdict-dot {
+  background: var(--ink-tertiary);
+}
+
+.run-item-link {
+  text-decoration: none;
+  min-width: 0;
+}
+
+.run-item-link:hover .run-goal {
+  color: var(--accent-hover);
+}
+
 /* Three independently-scrolling columns: chat feed / device canvas / plan.
    The 176px subtracted is topbar(48) + container's top+bottom padding
    (32+64) + this screen's page-header -- not pixel-exact, just enough that

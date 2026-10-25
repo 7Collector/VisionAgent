@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from visionagent.config import GeminiSettings, Settings
+from visionagent.config import AVAILABLE_MODELS, GeminiSettings, Settings
 from visionagent.core.projects import ProjectNotFoundError, ProjectStore, WorkflowNotFoundError
 from visionagent.core.runner import (
     AppLaunchError,
@@ -43,13 +43,23 @@ gemini_settings = GeminiSettings()
 
 app = FastAPI(title="VisionAgent")
 project_store = ProjectStore(settings.projects_dir)
-run_manager = RunManager(settings, gemini_settings.gemini_api_key, project_store=project_store)
+# Any key lets a run start -- the provider-specific check happens per-model in
+# prepare_android_run (a GPT run must not be blocked just because only
+# OPENAI_API_KEY is configured).
+run_manager = RunManager(
+    settings, gemini_settings.gemini_api_key or gemini_settings.openai_api_key, project_store=project_store
+)
 video_registry = VideoRegistry(settings.adb_path)
 
 
 @app.get("/api/devices")
 def get_devices() -> list[str]:
     return list_device_serials(settings.adb_path)
+
+
+@app.get("/api/models")
+def get_models() -> list[dict]:
+    return AVAILABLE_MODELS
 
 
 @app.get("/api/packages")
@@ -163,7 +173,7 @@ def get_workflow_runs(project_id: str, workflow_id: str) -> list[dict]:
 async def start_run(req: StartRunRequest) -> StartRunResponse:
     try:
         handle = await run_manager.start(
-            req.goal, req.device, req.app, req.max_turns, project_id=req.project_id, workflow_id=req.workflow_id
+            req.goal, req.device, req.app, req.max_turns, project_id=req.project_id, workflow_id=req.workflow_id, model_override=req.model
         )
     except MissingApiKeyError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -208,7 +218,9 @@ def get_runs() -> list[dict]:
 def get_run(run_id: str) -> dict:
     run_json_path = Path(settings.runs_dir) / run_id / "run.json"
     if run_json_path.is_file():
-        return json.loads(run_json_path.read_text())
+        payload = json.loads(run_json_path.read_text())
+        payload.setdefault("status", "finished")
+        return payload
     try:
         handle = run_manager.get_live(run_id)
     except RunNotFoundError as e:

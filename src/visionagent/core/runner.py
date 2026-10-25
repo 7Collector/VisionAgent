@@ -5,13 +5,15 @@ import subprocess
 import time
 from dataclasses import dataclass
 
-from visionagent.config import Settings
+from visionagent.config import GeminiSettings, Settings, uses_live_transport
 from visionagent.core.events import EventSink
 from visionagent.core.projects import Project, Workflow
-from visionagent.core.session import AgentSession
+from visionagent.core.session import SYSTEM_INSTRUCTION, AgentSession
 from visionagent.drivers.android.adb import AdbClient, AdbError
 from visionagent.drivers.android.driver import AndroidDriver
 from visionagent.drivers.android.frames import AdbScreencapSource
+from visionagent.llm.client import LLMClient
+from visionagent.llm.live import LiveClient
 
 # Shared by cli.py and web/runs.py so both entrypoints stand up a run the same
 # way instead of two device-setup paths that can drift.
@@ -68,9 +70,10 @@ def prepare_android_run(
     project: Project | None = None,
     workflow: Workflow | None = None,
     message_queue: asyncio.Queue[str] | None = None,
+    model_override: str | None = None,
 ) -> PreparedRun:
     if not api_key:
-        raise MissingApiKeyError("GEMINI_API_KEY is not set (see .env.example).")
+        raise MissingApiKeyError("No API key is set -- set GEMINI_API_KEY and/or OPENAI_API_KEY (see .env.example).")
 
     serial = discover_device(settings.adb_path, device or (project.device_serial if project else None))
 
@@ -102,11 +105,54 @@ def prepare_android_run(
 
     effective_max_turns = max_turns or (project.max_turns if project else None) or settings.max_turns
 
+    # Construct LLM client based on model provider
+    effective_model = model_override or settings.model
+    llm_settings = GeminiSettings()
+
+    from visionagent.core.tools.registry import default_registry
+    registry = default_registry()
+
+    if uses_live_transport(effective_model):
+        # Gemini Live API / BidiGenerateContent models (e.g.
+        # gemini-3.1-flash-live-preview, gemini-robotics-er-2-streaming-
+        # preview) speak a websocket protocol -- only the native google.genai
+        # SDK implements that, so the OpenAI-compatible endpoint is out.
+        llm_api_key = llm_settings.gemini_api_key
+        if not llm_api_key:
+            raise MissingApiKeyError("GEMINI_API_KEY is not set (see .env.example).")
+        client = LiveClient(
+            api_key=llm_api_key,
+            model=effective_model,
+            tool_declarations=registry.declarations(),
+            system_instruction=SYSTEM_INSTRUCTION,
+        )
+    else:
+        if effective_model.startswith("gemini"):
+            # Gemini via OpenAI-compatible endpoint
+            llm_api_key = llm_settings.gemini_api_key
+            if not llm_api_key:
+                raise MissingApiKeyError("GEMINI_API_KEY is not set (see .env.example).")
+            base_url: str | None = "https://generativelanguage.googleapis.com/v1beta/openai/"
+        else:
+            # OpenAI or other OpenAI-compatible providers
+            llm_api_key = llm_settings.openai_api_key
+            if not llm_api_key:
+                raise MissingApiKeyError("OPENAI_API_KEY is not set (see .env.example).")
+            base_url = None
+
+        client = LLMClient(
+            api_key=llm_api_key,
+            model=effective_model,
+            base_url=base_url,
+            tool_declarations=registry.declarations(),
+            system_instruction=SYSTEM_INSTRUCTION,
+        )
+
     session = AgentSession(
         driver=driver,
         frame_source=frame_source,
-        api_key=api_key,
-        model=settings.model,
+        api_key=api_key,  # kept for backwards compat, unused when client= is provided
+        model=effective_model,
         max_turns=effective_max_turns,
         turn_timeout_s=settings.turn_timeout_s,
         settle_poll_interval_s=settings.settle_poll_interval_s,
@@ -115,6 +161,7 @@ def prepare_android_run(
         project=project,
         workflow=workflow,
         message_queue=message_queue,
+        client=client,
     )
 
     return PreparedRun(session=session, driver=driver, serial=serial)

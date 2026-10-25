@@ -7,6 +7,7 @@ export interface StartRunRequest {
   device?: string | null;
   app?: string | null;
   max_turns?: number | null;
+  model?: string | null;
   project_id?: string | null;
   workflow_id?: string | null;
 }
@@ -66,6 +67,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export function listDevices(): Promise<string[]> {
   return request("/api/devices");
+}
+
+export function listModels(): Promise<{ id: string; provider: string }[]> {
+  return request("/api/models");
 }
 
 export function listPackages(serial: string): Promise<AppPackage[]> {

@@ -15,6 +15,7 @@ class StartRunRequest(BaseModel):
     device: str | None = None
     app: str | None = None
     max_turns: int | None = None
+    model: str | None = None
     project_id: str | None = None
     # Required if project_id is given and the project has more than one
     # workflow; defaults to the project's first workflow otherwise.

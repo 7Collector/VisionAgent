@@ -5,6 +5,7 @@ import contextlib
 import logging
 
 from visionagent.drivers.android.adb import AdbClient
+from visionagent.drivers.android.frames import png_bytes_to_jpeg
 
 logger = logging.getLogger(__name__)
 
@@ -15,11 +16,16 @@ class ScreencapPoller:
     client is subscribed. Not true scrcpy streaming -- see the plan/README for
     why: no v4l2loopback/ffmpeg dependency, and ~8-10fps is plenty for
     watching UI (not fast-motion) interactions live.
+
+    Frames are downscaled+JPEG-encoded before broadcast: a raw screencap PNG
+    is ~1.4MB, which is several MB/s over the WS at poll rate and visibly
+    stutters the mirror; a small JPEG keeps it smooth.
     """
 
-    def __init__(self, adb: AdbClient, interval_s: float = 0.12) -> None:
+    def __init__(self, adb: AdbClient, interval_s: float = 0.12, jpeg_quality: int = 55) -> None:
         self._adb = adb
         self._interval_s = interval_s
+        self._jpeg_quality = jpeg_quality
         self._subscribers: list[asyncio.Queue[bytes]] = []
         self._task: asyncio.Task[None] | None = None
 
@@ -41,9 +47,15 @@ class ScreencapPoller:
         loop = asyncio.get_event_loop()
         while self._subscribers:
             try:
-                frame = await loop.run_in_executor(None, self._adb.screencap)
+                raw = await loop.run_in_executor(None, self._adb.screencap)
             except Exception:
                 logger.warning("screencap poll failed", exc_info=True)
+                await asyncio.sleep(self._interval_s)
+                continue
+            try:
+                frame = png_bytes_to_jpeg(raw, quality=self._jpeg_quality)
+            except Exception:
+                logger.warning("frame encode failed", exc_info=True)
                 await asyncio.sleep(self._interval_s)
                 continue
             for queue in list(self._subscribers):

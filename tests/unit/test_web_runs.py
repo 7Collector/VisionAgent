@@ -124,13 +124,14 @@ def make_prepare_run(client: GatedClient) -> Callable[..., PreparedRun]:
         project: Any = None,
         workflow: Any = None,
         message_queue: Any = None,
+        model_override: str | None = None,
     ) -> PreparedRun:
         driver = FakeDriver()
         session = AgentSession(
             driver=driver,
             frame_source=FakeFrameSource(),
             api_key=api_key,
-            model=settings.model,
+            model=model_override or settings.model,
             client=client,
             on_event=on_event,
             settle_poll_interval_s=0.01,
@@ -320,9 +321,11 @@ class TestEventBusIntegration:
         manager = make_manager(settings, client)
         handle = await manager.start("goal", None, None, None)
         queue = manager.get_live(handle.run_id).bus.subscribe()
-        # start() only schedules the background task; give it a tick to run
-        # up to its first real suspension point (the gate) before asserting.
-        await asyncio.sleep(0)
+        # start() only schedules the background task; give it time to run up to
+        # its first real suspension point (the gate). The settle+capture now
+        # uses run_in_executor, so a single sleep(0) tick isn't enough --
+        # use a small real sleep to let the thread pool hop complete.
+        await asyncio.sleep(0.1)
 
         collected: list[RunEvent] = []
         while not queue.empty():

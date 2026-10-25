@@ -63,7 +63,7 @@ cli.py ─┐
         ├─> core/runner.py (prepare_android_run: device discovery, --app launch, AgentSession construction)
 web/  ──┘        -> core/session.py   (AgentSession: the turn loop)
                        -> core/tools/registry.py + core/tools/*.py  (tool dispatch)
-                       -> llm/gemini.py                             (generateContent transport)
+                       -> llm/  (live.py | client.py | gemini.py -- transport picked by model id)
                        -> core/device.py (DeviceDriver ABC) / core/frames.py (FrameSource ABC)
                             -> drivers/android/*                     (the only Android-specific code)
 ```
@@ -134,6 +134,34 @@ non-blocking, same contract as `EventSink`) — the web UI's message-queue hook
 before the next `send_message_stream`, and anything it returns is appended as
 extra text parts alongside that round's function responses, at no extra
 request cost.
+
+There are now three interchangeable LLM transports behind `AgentSession`'s
+duck-typed client surface (`__aenter__`/`send_goal`/`run_turn`, all raising
+`LLMRequestFailed` on unrecoverable transport failure); `core/runner.py`
+picks by `config.uses_live_transport(model_id)` (ids containing "live",
+"native-audio", or "streaming") → **`llm/live.py`** (`LiveClient`, Gemini
+Live API over `client.aio.live.connect` — covers e.g.
+`gemini-3.1-flash-live-preview` and
+`gemini-robotics-er-2-streaming-preview`), other `gemini-*` →
+**`llm/client.py`** (`LLMClient`, OpenAI-compatible endpoint), everything
+else → OpenAI. `LiveClient` exists because its protocol differs enough to
+need its own loop: `send_client_content` is only allowed once, to seed the
+goal (requires `history_config.initial_history_in_client_content=True`);
+post-action screenshots go as `send_realtime_input(video=...)` — never
+`media=`, whose `media_chunks` wire format these models reject; queued user
+notes are folded into the first function response's payload because realtime
+text input counts as barge-in activity and cuts off the model mid-reply
+(`realtime_input_config.activity_handling=NO_INTERRUPTION` keeps a stray
+activity burst from cancelling the in-flight tool call outright). Response
+modalities split by family (each rejects the other with close code 1007):
+`*-live-*`/native-audio models are audio-to-audio — they reject TEXT, audio
+chunks are discarded, and commentary arrives via `output_audio_transcription`
+— while e.g. the robotics streaming model rejects AUDIO and wants plain TEXT.
+Sessions are stateful websockets: sliding-window context compression lifts
+the ~10min default session cap for long missions, and `session_resumption`
+handles are tracked so a dropped socket resumes from checkpoint instead of
+aborting (bounded by `max_reconnects`). Tests fake the session boundary the
+same way as the other transports — see `tests/unit/test_live_client.py`.
 
 **`core/session.py`**'s `AgentSession` is where the loop guards live:
 `max_turns` (default 120, counted in tool calls, not model turns, since one

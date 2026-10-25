@@ -6,13 +6,14 @@ import {
   deleteProject,
   deleteWorkflow,
   getProject,
+  listModels,
   listWorkflowRuns,
   startRun,
   updateProject,
   updateWorkflow,
 } from "../api";
 import type { Project, RunSummary, Workflow } from "../types";
-import { Dialog } from "../umbra";
+import { Dialog, Select } from "../umbra";
 import { MemoryPanel } from "./MemoryPanel";
 import { ProjectForm, type ProjectFormValues } from "./ProjectForm";
 import { WorkflowForm, type WorkflowFormValues } from "./WorkflowForm";
@@ -24,6 +25,8 @@ export function ProjectDetail() {
   const navigate = useNavigate();
   const [project, setProject] = useState<Project | null>(null);
   const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [models, setModels] = useState<{ id: string; provider: string }[]>([]);
+  const [model, setModel] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,6 +50,15 @@ export function ProjectDetail() {
   }, [projectId]);
 
   useEffect(refreshProject, [refreshProject]);
+
+  useEffect(() => {
+    listModels()
+      .then((list) => {
+        setModels(list);
+        setModel((current) => current ?? list[0]?.id ?? null);
+      })
+      .catch(() => setModels([]));
+  }, []);
 
   useEffect(() => {
     if (!projectId || !activeWorkflowId) return;
@@ -123,7 +135,7 @@ export function ProjectDetail() {
     setStarting(true);
     setError(null);
     try {
-      const response = await startRun({ project_id: projectId, workflow_id: activeWorkflow.id });
+      const response = await startRun({ project_id: projectId, workflow_id: activeWorkflow.id, model });
       navigate(`/app/runs/${response.run_id}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to start run");
@@ -165,13 +177,21 @@ export function ProjectDetail() {
             {activeRun.status === "queued" ? "View queued run" : "Watch run in progress"} ↗
           </Link>
         ) : (
-          <button
-            className="u-btn u-btn--primary u-btn--md"
-            onClick={handleStartSession}
-            disabled={starting || !activeWorkflow}
-          >
-            {starting ? "Starting…" : "Start session"}
-          </button>
+          <div style={{ display: "flex", gap: "12px", alignItems: "flex-end" }}>
+            <Select
+              label="Model"
+              value={model ?? ""}
+              onChange={(e) => setModel(e.target.value)}
+              options={models.map((m) => ({ value: m.id, label: m.id }))}
+            />
+            <button
+              className="u-btn u-btn--primary u-btn--md"
+              onClick={handleStartSession}
+              disabled={starting || !activeWorkflow}
+            >
+              {starting ? "Starting…" : "Start session"}
+            </button>
+          </div>
         )}
       </div>
 

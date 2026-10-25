@@ -35,6 +35,12 @@ def run(
         None, "--app", "-a", help="Package to launch before testing begins."
     ),
     max_turns: int = typer.Option(None, help="Override the configured max tool calls for this run."),
+    model: str = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Model to drive the agent (e.g. gemini-3.7-flash, gemini-3.1-flash-live-preview, gpt-5.6-luna).",
+    ),
 ) -> None:
     """Run a UI test against a connected Android device/emulator."""
     settings = Settings()
@@ -45,16 +51,17 @@ def run(
     try:
         prepared = prepare_android_run(
             settings=settings,
-            api_key=gemini_settings.gemini_api_key,
+            api_key=gemini_settings.gemini_api_key or gemini_settings.openai_api_key,
             device=device,
             app_package=app_package,
             max_turns=max_turns,
+            model_override=model,
         )
     except (MissingApiKeyError, DeviceDiscoveryError, AppLaunchError) as e:
         typer.secho(str(e), fg=typer.colors.RED)
         raise typer.Exit(1) from e
 
-    typer.echo(f"Running on {prepared.serial}: {goal}")
+    typer.echo(f"Running on {prepared.serial} [{prepared.session.model}]: {goal}")
     started_at = time.time()
     result = asyncio.run(prepared.session.run(goal))
     finished_at = time.time()
@@ -62,7 +69,7 @@ def run(
     writer = TraceWriter(settings.runs_dir)
     run_dir = writer.write(
         goal=goal,
-        model=settings.model,
+        model=prepared.session.model,
         device=prepared.driver.info(),
         result=result,
         started_at=started_at,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { listProjects, listRuns } from "../api";
+import { listDevices, listProjects, listRuns } from "../api";
 import { useLiveVideo } from "../hooks/useLiveVideo";
 import type { Project, RunSummary } from "../types";
 import { Badge, Card } from "../umbra";
@@ -15,6 +15,14 @@ function VerdictBadge({ status, verdict }: { status: string; verdict: string | n
   );
 }
 
+function formatDuration(totalS: number): string {
+  const m = Math.floor(totalS / 60);
+  const s = Math.round(totalS % 60);
+  if (m === 0) return `${s}s`;
+  if (m < 60) return `${m}m ${s.toString().padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 function ActiveNowThumb({ serial }: { serial: string }) {
   const { frameUrl } = useLiveVideo(serial);
   return frameUrl ? (
@@ -25,18 +33,25 @@ function ActiveNowThumb({ serial }: { serial: string }) {
 }
 
 function ActiveNowCard({ run, project }: { run: RunSummary; project: Project | undefined }) {
+  const queued = run.status === "queued";
   return (
     <Link to={`/app/runs/${run.run_id}`} className="active-now-card">
-      {run.serial ? <ActiveNowThumb serial={run.serial} /> : <div className="active-now-thumb" />}
+      {run.serial && !queued ? <ActiveNowThumb serial={run.serial} /> : <div className="active-now-thumb" />}
       <div className="active-now-body">
         <div className="active-now-goal">{run.goal}</div>
         <div className="active-now-meta">
           {project ? project.name : "Quick run"} · started {new Date(run.started_at * 1000).toLocaleTimeString()}
         </div>
       </div>
-      <Badge tone="accent" dot>
-        running
-      </Badge>
+      {queued ? (
+        <Badge tone="neutral" dot>
+          {run.queue_position != null ? `queued · ${run.queue_position} ahead` : "queued"}
+        </Badge>
+      ) : (
+        <Badge tone="accent" dot>
+          running
+        </Badge>
+      )}
     </Link>
   );
 }
@@ -49,9 +64,7 @@ function ProjectCard({ project, runs }: { project: Project; runs: RunSummary[] }
       <Card interactive>
         <div className="project-card-title">{project.name}</div>
         <div className="project-card-mission">
-          {project.workflows.length === 1
-            ? project.workflows[0].goal
-            : `${project.workflows.length} workflows`}
+          {project.workflows.length === 1 ? project.workflows[0].goal : `${project.workflows.length} workflows`}
         </div>
         <div className="project-card-meta">
           <span>
@@ -67,10 +80,12 @@ function ProjectCard({ project, runs }: { project: Project; runs: RunSummary[] }
 export function Dashboard() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [runs, setRuns] = useState<RunSummary[]>([]);
+  const [devices, setDevices] = useState<string[]>([]);
 
   const refresh = useCallback(() => {
     listProjects().then(setProjects).catch(() => {});
     listRuns().then(setRuns).catch(() => {});
+    listDevices().then(setDevices).catch(() => setDevices([]));
   }, []);
 
   useEffect(() => {
@@ -79,8 +94,9 @@ export function Dashboard() {
     return () => clearInterval(interval);
   }, [refresh]);
 
-  const active = runs.filter((r) => r.status === "running");
-  const recent = runs.filter((r) => r.status === "finished").slice(0, 3);
+  const live = runs.filter((r) => r.status === "running" || r.status === "queued");
+  const finished = runs.filter((r) => r.status === "finished");
+  const recent = finished.slice(0, 5);
   const projectById = new Map(projects.map((p) => [p.id, p]));
 
   return (
@@ -90,16 +106,28 @@ export function Dashboard() {
           <h1 className="page-title">Projects</h1>
           <p className="page-subtitle">Standing missions the agent works across many sessions.</p>
         </div>
-        <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--md">
-          New project
-        </Link>
+        <div style={{ display: "flex", alignItems: "center", gap: "var(--space-md)" }}>
+          <span className={`device-chip ${devices.length > 0 ? "device-chip--online" : "device-chip--offline"}`}>
+            <span className="verdict-dot" />
+            {devices.length > 0
+              ? `${devices.length} device${devices.length === 1 ? "" : "s"} attached`
+              : "no device attached"}
+          </span>
+          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--md">
+            New project
+          </Link>
+        </div>
       </div>
 
-      {active.length > 0 && (
+      {live.length > 0 && (
         <div className="active-now-strip">
           <p className="section-eyebrow">Active now</p>
-          {active.map((run) => (
-            <ActiveNowCard key={run.run_id} run={run} project={run.project_id ? projectById.get(run.project_id) : undefined} />
+          {live.map((run) => (
+            <ActiveNowCard
+              key={run.run_id}
+              run={run}
+              project={run.project_id ? projectById.get(run.project_id) : undefined}
+            />
           ))}
         </div>
       )}
@@ -124,7 +152,7 @@ export function Dashboard() {
           <p className="section-eyebrow" style={{ margin: 0 }}>
             Recent runs
           </p>
-          {runs.filter((r) => r.status === "finished").length > 3 && (
+          {finished.length > 5 && (
             <Link to="/app/runs" className="breadcrumb" style={{ margin: 0 }}>
               View all →
             </Link>
@@ -136,13 +164,16 @@ export function Dashboard() {
           <ul className="run-list">
             {recent.map((run) => (
               <li key={run.run_id} className="run-item">
-                <div className="run-item-main">
+                <Link to={`/app/runs/${run.run_id}`} className="run-item-main run-item-link">
                   <VerdictBadge status={run.status} verdict={run.verdict} />
                   <span className="run-goal" title={run.goal}>
                     {run.goal}
                   </span>
-                </div>
+                </Link>
                 <div className="run-item-meta">
+                  {run.finished_at != null && (
+                    <span className="mono">{formatDuration(run.finished_at - run.started_at)}</span>
+                  )}
                   <span className="mono">{new Date(run.started_at * 1000).toLocaleString()}</span>
                   <a href={`/runs/${run.run_id}/report.html`} target="_blank" rel="noreferrer">
                     Report ↗

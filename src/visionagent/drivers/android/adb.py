@@ -86,8 +86,15 @@ class AdbClient:
         return self._run("exec-out", "screencap", "-p")
 
     def dump_hierarchy(self) -> str:
-        self._run("shell", "uiautomator", "dump", "/sdcard/visionagent_dump.xml")
-        raw = self._run("exec-out", "cat", "/sdcard/visionagent_dump.xml")
+        # Combine dump + cat into one exec-out call via shell pipeline.
+        # The sh -c argument is a hardcoded literal (no user input), safe per
+        # the no-shell-injection constraint. Stderr redirect ensures only XML
+        # reaches stdout.
+        raw = self._run(
+            "exec-out",
+            "sh", "-c",
+            "uiautomator dump /sdcard/visionagent_dump.xml >/dev/null 2>&1 && cat /sdcard/visionagent_dump.xml"
+        )
         return raw.decode("utf-8", errors="replace")
 
     def current_activity(self) -> str:

@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VISIONAGENT_", env_file=".env", extra="ignore")
 
-    model: str = "gemini-3.6-flash"
+    model: str = "gemini-3.7-flash"
     adb_path: str = "adb"
     max_turns: int = 120
     turn_timeout_s: int = 1800
@@ -30,3 +30,23 @@ class GeminiSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", extra="ignore")
 
     gemini_api_key: str = ""
+    openai_api_key: str = ""
+
+
+# Available models for the web UI model picker
+AVAILABLE_MODELS = [
+    {"id": "gemini-3.7-flash", "provider": "gemini"},
+    {"id": "gemini-3.1-flash-live-preview", "provider": "gemini"},
+    {"id": "gemini-robotics-er-2-streaming-preview", "provider": "gemini"},
+    {"id": "gpt-5.6-luna", "provider": "openai"},
+    {"id": "gpt-5.6-sol", "provider": "openai"},
+]
+
+# Model ids routed through llm/live.py (Gemini Live API / BidiGenerateContent
+# websocket transport). Live-family ids contain "live" (or "native-audio");
+# the robotics ER streaming model speaks the same protocol without either.
+_LIVE_TRANSPORT_MARKERS = ("live", "native-audio", "streaming")
+
+
+def uses_live_transport(model_id: str) -> bool:
+    return any(marker in model_id for marker in _LIVE_TRANSPORT_MARKERS)

@@ -3,7 +3,7 @@ import type { FormEvent, KeyboardEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import { getRun, sendRunMessage } from "../api";
 import { useRunEvents } from "../hooks/useRunEvents";
-import { buildFeedItems, buildTurnsFromTrace, type FeedItem } from "../lib/turns";
+import { buildFeedItems, buildTurnsFromTrace, type FeedItem, type TurnChip } from "../lib/turns";
 import type { PlanStep, RunDetail } from "../types";
 import { Button, Input } from "../umbra";
 import { LiveScreen } from "./LiveScreen";
@@ -18,6 +18,44 @@ function latestPlan(events: { type: string; data: Record<string, unknown> }[]): 
     if (events[i].type === "plan_updated") return (events[i].data.plan as PlanStep[]) ?? [];
   }
   return [];
+}
+
+function formatDuration(totalS: number): string {
+  const m = Math.floor(totalS / 60);
+  const s = Math.round(totalS % 60);
+  if (m === 0) return `${s}s`;
+  if (m < 60) return `${m}m ${s.toString().padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+/** Ticks once per second while `active` -- drives the live elapsed clock. */
+function useElapsed(startedMs: number | null, active: boolean): number | null {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [active]);
+  if (!startedMs || Number.isNaN(startedMs)) return null;
+  return Math.max(0, (now - startedMs) / 1000);
+}
+
+function describeAction(chip: TurnChip | undefined): string {
+  if (!chip) return "acting…";
+  const args = chip.args ?? {};
+  const target =
+    args.element_id != null
+      ? `element ${args.element_id}`
+      : args.direction != null
+        ? String(args.direction)
+        : args.key != null
+          ? String(args.key)
+          : args.package != null
+            ? String(args.package)
+            : "";
+  const suffix = target ? ` · ${target}` : "";
+  return `${chip.toolName}${suffix}…`;
 }
 
 export function RunView() {
@@ -54,14 +92,12 @@ export function RunView() {
     return () => clearTimeout(timer);
   }, [finishedEvent, runId]);
 
-  // The finished (non-live) branch stays a plain Turn[] -- it's out of scope
-  // for the 3-column/message-queue redesign (no live device, no messages).
-  const finishedTurns = useMemo(() => (run?.trace ? buildTurnsFromTrace(run.trace, runId ?? "") : []), [run, runId]);
+  const finishedTurns = useMemo(
+    () => (run?.trace && !isLive ? buildTurnsFromTrace(run.trace, runId ?? "") : []),
+    [run, runId, isLive]
+  );
   const feedItems: FeedItem[] = useMemo(() => (isLive ? buildFeedItems(events) : []), [isLive, events]);
 
-  // Auto-scroll and JumpToLatest target the chat pane's own scroll
-  // container now, not the page -- each of the 3 columns scrolls
-  // independently (see .run-workspace in App.css).
   useEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
@@ -78,6 +114,12 @@ export function RunView() {
     if (autoScroll && el) el.scrollTo({ top: el.scrollHeight });
   }, [feedItems, autoScroll]);
 
+  // Hooks must run unconditionally -- derive nullable values instead of
+  // bailing out before them.
+  const isLiveRun = Boolean(run && (run.status === "running" || run.status === "queued"));
+  const runStartedMs = ((run?.started_at ?? Date.now() / 1000) as number) * 1000;
+  const elapsedS = useElapsed(runStartedMs, isLiveRun);
+
   if (!runId) return null;
   if (!run) {
     return <p className="u-hint">Loading…</p>;
@@ -86,8 +128,17 @@ export function RunView() {
   const liveSerial = run.serial ?? run.device?.serial ?? null;
   const plan = latestPlan(events);
   const effectiveStatus = run.status === "queued" && startedRunning ? "running" : run.status;
-  const runStartedMs = (run.started_at ?? Date.now() / 1000) * 1000;
   const canSendMessage = isLive && startedRunning && !finishedEvent;
+
+  // Live stats
+  const liveToolCalls = events.filter((e) => e.type === "tool_call_started").length;
+  const liveFindings = events.filter((e) => e.type === "finding").length;
+  const lastStartedAction = [...events].reverse().find((e) => e.type === "tool_call_started");
+  const lastChip = lastStartedAction
+    ? feedItems
+        .flatMap((it) => (it.kind === "turn" ? it.turn.chips : []))
+        .find((c) => c.index === Number(lastStartedAction.data.index))
+    : undefined;
 
   async function handleSendMessage(e: FormEvent) {
     e.preventDefault();
@@ -116,7 +167,10 @@ export function RunView() {
       <div className="page-header">
         <div>
           {run.project_id ? (
-            <Link to={`/app/projects/${run.project_id}${run.workflow_id ? `?workflow=${run.workflow_id}` : ""}`} className="breadcrumb">
+            <Link
+              to={`/app/projects/${run.project_id}${run.workflow_id ? `?workflow=${run.workflow_id}` : ""}`}
+              className="breadcrumb"
+            >
               ← Back to project
             </Link>
           ) : (
@@ -130,6 +184,43 @@ export function RunView() {
           <p className="page-subtitle mono">{run.goal}</p>
         </div>
       </div>
+
+      {(isLive || run.outcome) && (
+        <div className="run-stats-strip">
+          {elapsedS != null && (
+            <span className="run-stat">
+              <span className={`run-stat-value ${isLive && !finishedEvent ? "mono" : ""}`}>
+                {finishedEvent || !isLive ? formatDuration(run.duration_s ?? elapsedS) : formatDuration(elapsedS)}
+              </span>
+              <span className="run-stat-label">{isLive && !finishedEvent ? "elapsed" : "duration"}</span>
+            </span>
+          )}
+          <span className="run-stat">
+            <span className="run-stat-value mono">
+              {isLive && !finishedEvent ? liveToolCalls : (run.tool_calls_used ?? finishedTurns.reduce((n, t) => n + t.chips.length, 0))}
+            </span>
+            <span className="run-stat-label">actions</span>
+          </span>
+          <span className={`run-stat${(isLive && !finishedEvent ? liveFindings : (run.findings?.length ?? 0)) > 0 ? " run-stat--accent" : ""}`}>
+            <span className="run-stat-value mono">
+              {isLive && !finishedEvent ? liveFindings : (run.findings?.length ?? 0)}
+            </span>
+            <span className="run-stat-label">findings</span>
+          </span>
+          {run.model && (
+            <span className="run-stat">
+              <span className="run-stat-value run-stat-value--soft mono">{run.model}</span>
+              <span className="run-stat-label">model</span>
+            </span>
+          )}
+          {liveSerial && (
+            <span className="run-stat">
+              <span className="run-stat-value run-stat-value--soft mono">{liveSerial}</span>
+              <span className="run-stat-label">device</span>
+            </span>
+          )}
+        </div>
+      )}
 
       {run.status === "queued" && !startedRunning && (
         <div className="verdict-banner" style={{ marginBottom: "var(--space-lg)" }}>
@@ -164,13 +255,15 @@ export function RunView() {
                 {!finishedEvent && startedRunning && (
                   <div className="feed-status-row">
                     <span className="status-dot status-live" />
-                    acting…
+                    {describeAction(lastChip)}
                   </div>
                 )}
               </div>
               {!autoScroll && (
                 <JumpToLatest
-                  onClick={() => chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" })}
+                  onClick={() =>
+                    chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" })
+                  }
                 />
               )}
             </div>
@@ -200,7 +293,10 @@ export function RunView() {
       ) : (
         <div>
           {run.outcome && (
-            <div className={`verdict-banner verdict-banner-${run.outcome.verdict}`} style={{ marginBottom: "var(--space-md)" }}>
+            <div
+              className={`verdict-banner verdict-banner-${run.outcome.verdict}`}
+              style={{ marginBottom: "var(--space-md)" }}
+            >
               <span className="verdict-label">{run.outcome.verdict.toUpperCase()}</span>
               <span className="verdict-summary">{run.outcome.summary}</span>
               {run.aborted_reason && <span className="verdict-aborted">Aborted: {run.aborted_reason}</span>}
@@ -210,7 +306,12 @@ export function RunView() {
             <p className="section-eyebrow" style={{ margin: 0 }}>
               Agent feed
             </p>
-            <a className="u-btn u-btn--secondary u-btn--sm" href={`/runs/${run.run_id}/report.html`} target="_blank" rel="noreferrer">
+            <a
+              className="u-btn u-btn--secondary u-btn--sm"
+              href={`/runs/${run.run_id}/report.html`}
+              target="_blank"
+              rel="noreferrer"
+            >
               Open full report ↗
             </a>
           </div>

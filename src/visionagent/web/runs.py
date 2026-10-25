@@ -67,6 +67,7 @@ class RunHandle:
     device: str | None = None
     app: str | None = None
     max_turns: int | None = None
+    model: str | None = None
     # Live-only (see ARCHITECTURE.md's core/session.py paragraph): a user-queued
     # message rides along on the next tool-response round trip via
     # AgentSession's drain_messages hook. Not persisted into TraceEntry/
@@ -200,6 +201,7 @@ class RunManager:
         *,
         project_id: str | None = None,
         workflow_id: str | None = None,
+        model_override: str | None = None,
     ) -> RunHandle:
         # ProjectNotFoundError propagates to the caller (web/app.py maps it to
         # 404) if project_id doesn't resolve.
@@ -239,6 +241,7 @@ class RunManager:
             device=device,
             app=app,
             max_turns=max_turns,
+            model=model_override,
         )
         self._runs[run_id] = handle
 
@@ -274,6 +277,7 @@ class RunManager:
                 project=project,
                 workflow=workflow,
                 message_queue=handle.message_queue,
+                model_override=handle.model,
             ),
         )
 
@@ -289,7 +293,7 @@ class RunManager:
             writer = TraceWriter(self._settings.runs_dir)
             run_dir = writer.write(
                 goal=handle.goal,
-                model=self._settings.model,
+                model=handle.model or self._settings.model,
                 device=prepared.driver.info(),
                 result=result,
                 started_at=handle.started_at or finished_at,

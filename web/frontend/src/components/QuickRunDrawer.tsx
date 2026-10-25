@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { ApiError, listDevices, startRun } from "../api";
+import { ApiError, listDevices, listModels, startRun } from "../api";
 import { Button, IconButton, Input, Select } from "../umbra";
 
 interface Props {
@@ -11,6 +11,8 @@ export function QuickRunDrawer({ onClose }: Props) {
   const navigate = useNavigate();
   const [devices, setDevices] = useState<string[]>([]);
   const [device, setDevice] = useState<string | null>(null);
+  const [models, setModels] = useState<{ id: string; provider: string }[]>([]);
+  const [model, setModel] = useState<string | null>(null);
   const [goal, setGoal] = useState("");
   const [app, setApp] = useState("");
   const [starting, setStarting] = useState(false);
@@ -23,6 +25,12 @@ export function QuickRunDrawer({ onClose }: Props) {
         setDevice((current) => current ?? list[0] ?? null);
       })
       .catch(() => setDevices([]));
+    listModels()
+      .then((list) => {
+        setModels(list);
+        setModel((current) => current ?? list[0]?.id ?? null);
+      })
+      .catch(() => setModels([]));
   }, []);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -31,7 +39,7 @@ export function QuickRunDrawer({ onClose }: Props) {
     setStarting(true);
     setError(null);
     try {
-      const response = await startRun({ goal: goal.trim(), device, app: app.trim() || null });
+      const response = await startRun({ goal: goal.trim(), device, app: app.trim() || null, model });
       navigate(`/app/runs/${response.run_id}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to start run");
@@ -68,6 +76,12 @@ export function QuickRunDrawer({ onClose }: Props) {
             value={device ?? ""}
             onChange={(e) => setDevice(e.target.value)}
             options={devices.length ? devices : [{ value: "", label: "No devices attached" }]}
+          />
+          <Select
+            label="Model"
+            value={model ?? ""}
+            onChange={(e) => setModel(e.target.value)}
+            options={models.map((m) => ({ value: m.id, label: m.id }))}
           />
           <Input
             label="App package"
