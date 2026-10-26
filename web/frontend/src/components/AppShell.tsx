@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, Outlet, useParams } from "react-router-dom";
+import { Link, NavLink, Outlet, useLocation, useParams } from "react-router-dom";
 import { listProjects } from "../api";
 import type { Project } from "../types";
 import { Button, Icon } from "../umbra";
+import { NewAuditDrawer } from "./NewAuditDrawer";
 import { QuickRunDrawer } from "./QuickRunDrawer";
 
 export function AppShell() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [quickRunOpen, setQuickRunOpen] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
   const { projectId } = useParams<{ projectId: string }>();
+  const location = useLocation();
 
   useEffect(() => {
     listProjects()
@@ -24,14 +27,24 @@ export function AppShell() {
           VisionAgent
         </Link>
         <nav className="sidebar-nav">
-          <NavLink to="/app" end className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}>
+          <NavLink
+            to="/app"
+            end
+            className={({ isActive }) =>
+              `sidebar-link${isActive || location.pathname.startsWith("/app/audits") ? " active" : ""}`
+            }
+          >
+            <Icon name="scan-search" size={13} />
+            Audits
+          </NavLink>
+          <NavLink to="/app/projects" end className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}>
             <Icon name="layout-grid" size={13} />
             Projects
           </NavLink>
-          <button type="button" className="sidebar-link" onClick={() => setQuickRunOpen(true)}>
-            <Icon name="zap" size={13} />
-            Quick run
-          </button>
+          <NavLink to="/app/runs" className={({ isActive }) => `sidebar-link${isActive ? " active" : ""}`}>
+            <Icon name="list-checks" size={13} />
+            Goal runs
+          </NavLink>
         </nav>
         <div className="sidebar-section">
           <div className="sidebar-section-head">
@@ -57,13 +70,16 @@ export function AppShell() {
       <div className="console-main">
         <header className="topbar">
           <span className="topbar-spacer" />
-          <Button variant="secondary" size="sm" icon="zap" onClick={() => setQuickRunOpen(true)}>
-            Quick run
+          <Button variant="tertiary" size="sm" icon="zap" onClick={() => setQuickRunOpen(true)}>
+            Goal run
           </Button>
-          <Link to="/app/projects/new" className="u-btn u-btn--primary u-btn--sm">
+          <Link to="/app/projects/new" className="u-btn u-btn--secondary u-btn--sm">
             <Icon name="plus" size={13} />
             New project
           </Link>
+          <Button variant="primary" size="sm" icon="scan-search" onClick={() => setAuditOpen(true)}>
+            New audit
+          </Button>
         </header>
         <div className="container">
           <Outlet />
@@ -71,6 +87,7 @@ export function AppShell() {
       </div>
 
       {quickRunOpen && <QuickRunDrawer onClose={() => setQuickRunOpen(false)} />}
+      {auditOpen && <NewAuditDrawer projectId={projectId} onClose={() => setAuditOpen(false)} />}
     </div>
   );
 }

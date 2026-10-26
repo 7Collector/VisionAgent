@@ -18,10 +18,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.xmlpull.v1.XmlSerializer;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
-import java.io.InputStreamReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -49,8 +50,9 @@ import java.util.List;
  */
 public class ProbeInstrumentation extends Instrumentation {
     private static final String TAG = "VisionAgentProbe";
-    private static final String SOCKET_NAME = "visionagent_probe";
-    private static final int VERSION = 1;
+    private static final String SOCKET_PREFIX = "visionagent_probe_";
+    private static final int VERSION = 2;
+    private static final int MAX_REQUEST_BYTES = 64 * 1024;
 
     private static final int THUMB_WIDTH = 64;
     private static final double STATUS_BAR_FRACTION = 0.04;
@@ -58,20 +60,25 @@ public class ProbeInstrumentation extends Instrumentation {
     private static final int MAX_BUFFERED_FRAMES = 150;
 
     private String token;
+    private String socketName;
     private UiAutomation automation;
 
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         token = arguments != null ? arguments.getString("token") : null;
+        String suffix = arguments != null ? arguments.getString("socket") : null;
+        // Per-run socket name: a fixed abstract name could be squatted by any
+        // app (which would then receive our token and could feed fake UI).
+        socketName = suffix != null && suffix.matches("[0-9a-f]{16,64}") ? SOCKET_PREFIX + suffix : null;
         start();
     }
 
     @Override
     public void onStart() {
         Bundle result = new Bundle();
-        if (token == null || token.length() < 16) {
-            result.putString("error", "missing token");
+        if (token == null || token.length() < 16 || socketName == null) {
+            result.putString("error", "missing token or socket");
             finish(1, result);
             return;
         }
@@ -82,8 +89,8 @@ public class ProbeInstrumentation extends Instrumentation {
                 | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
         automation.setServiceInfo(info);
 
-        try (LocalServerSocket server = new LocalServerSocket(SOCKET_NAME)) {
-            Log.i(TAG, "listening on @" + SOCKET_NAME);
+        try (LocalServerSocket server = new LocalServerSocket(socketName)) {
+            Log.i(TAG, "listening on @" + socketName);
             boolean running = true;
             while (running) {
                 try (LocalSocket client = server.accept()) {
@@ -101,11 +108,10 @@ public class ProbeInstrumentation extends Instrumentation {
 
     /** Serves requests on one connection until it closes. Returns false on `quit`. */
     private boolean serve(LocalSocket client) throws Exception {
-        BufferedReader in = new BufferedReader(
-                new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+        InputStream in = new BufferedInputStream(client.getInputStream());
         DataOutputStream out = new DataOutputStream(client.getOutputStream());
         String line;
-        while ((line = in.readLine()) != null) {
+        while ((line = readLine(in)) != null) {
             JSONObject req;
             try {
                 req = new JSONObject(line);
@@ -144,6 +150,18 @@ public class ProbeInstrumentation extends Instrumentation {
             }
         }
         return true;
+    }
+
+    /** One request line, capped at MAX_REQUEST_BYTES so a peer can't make us buffer without bound. */
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') return buf.toString("UTF-8");
+            if (buf.size() >= MAX_REQUEST_BYTES) throw new IOException("request too long");
+            buf.write(b);
+        }
+        return buf.size() > 0 ? buf.toString("UTF-8") : null;
     }
 
     // -- commands ---------------------------------------------------------------

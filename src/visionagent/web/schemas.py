@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from visionagent.audit.models import DesignRule
+from visionagent.core.diagnostics import DeviceCondition
 from visionagent.core.projects import Credential
 
 
@@ -65,6 +67,8 @@ class ProjectUpdateRequest(BaseModel):
     credentials: list[Credential] | None = None
     device_serial: str | None = None
     max_turns: int | None = None
+    design_rules: list[DesignRule] | None = None
+    avoid_labels: list[str] | None = None
 
 
 class WorkflowCreateRequest(BaseModel):
@@ -77,3 +81,17 @@ class WorkflowUpdateRequest(BaseModel):
     name: str | None = None
     goal: str | None = None
     instructions: str | None = None
+
+
+class StartAuditRequest(BaseModel):
+    app: str | None = None
+    device: str | None = None
+    project_id: str | None = None
+    conditions: list[DeviceCondition] = [DeviceCondition.DEFAULT]
+    judge_model: str | None = None  # None = server default, "" = model review off
+    navigator_model: str | None = None
+    max_actions: int | None = None
+    max_screens: int | None = None
+    max_minutes: float | None = None
+    allow_state_changes: bool = False
+    use_probe: bool = True

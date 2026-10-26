@@ -80,6 +80,18 @@ export interface Project {
   created_at: number;
   updated_at: number;
   workflows: Workflow[];
+  design_rules?: DesignRule[];
+  avoid_labels?: string[];
+}
+
+export interface DesignRule {
+  id: string;
+  title: string;
+  description: string;
+  severity: Severity;
+  check: string; // "model" for free-text rules; built-in check kinds otherwise
+  params: Record<string, unknown>;
+  enabled: boolean;
 }
 
 export interface DeviceInfo {

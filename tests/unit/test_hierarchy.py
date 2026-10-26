@@ -162,3 +162,9 @@ def test_render_includes_role() -> None:
     rendered = tree.render()
     assert "role=button" in rendered
     assert "role=list" in rendered
+
+
+def test_nodes_carry_their_owning_package() -> None:
+    # The audit explorer refuses to act on screens owned by another app.
+    tree = parse_hierarchy(FIXTURE)
+    assert tree.nodes and all(n.package for n in tree.nodes)

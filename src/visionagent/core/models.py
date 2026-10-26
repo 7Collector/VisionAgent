@@ -60,6 +60,10 @@ class UiNode(BaseModel):
     # parent's bounds when the accessible node and the real touch target
     # don't line up. None for a top-level surviving node.
     parent_id: int | None = None
+    # Owning app (Android package / iOS bundle id) when the platform reports
+    # it; "" if unknown. The audit explorer uses it to refuse acting on
+    # screens that belong to another app.
+    package: str = ""
     long_clickable: bool = False
     focusable: bool = False
     selected: bool = False

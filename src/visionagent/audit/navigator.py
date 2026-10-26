@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from visionagent.core.models import UiTree
+from visionagent.core.models import UiNode, UiTree
 from visionagent.llm.vision import VisionModel, VisionModelError
 
 # Optional LLM help for the two things a deterministic crawler can't do on
@@ -27,6 +28,44 @@ class NavAction:
     element_id: int | None = None
     text: str = ""
     direction: str = ""
+
+
+# -- form detection --------------------------------------------------------------
+
+FormKind = Literal["login", "form"]
+
+_SECRET_FIELD = re.compile(
+    r"password|passcode|passwd|\bpin\b|\botp\b|one[- ]?time|verification code|security code", re.IGNORECASE
+)
+_LOGIN_WORDS = re.compile(r"sign[ _-]?in|log[ _-]?in|signin|login|\botp\b|verification code|verify", re.IGNORECASE)
+_IDENTITY_FIELD = re.compile(r"e-?mail|user|login|account|phone|mobile|member", re.IGNORECASE)
+
+
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _field_texts(n: UiNode) -> str:
+    """Text, content-desc and resource id, with ids split into words
+    ("otp_input"/"etPassword" -> "otp input"/"et Password")."""
+    rid = _CAMEL.sub(" ", n.resource_id.rsplit("/", 1)[-1]).replace("_", " ").replace("-", " ")
+    return " ".join(t for t in (n.text, n.content_desc, rid) if t)
+
+
+def detect_form(tree: UiTree) -> FormKind | None:
+    """"login" for a sign-in form (a password/PIN/OTP field, or an
+    email/username/phone field on a screen that says sign in / log in),
+    "form" for any other screen with an enabled text field, else None."""
+    fields = [n for n in tree.nodes if n.editable and n.enabled]
+    if not fields:
+        return None
+    if any(_SECRET_FIELD.search(_field_texts(n)) for n in fields):
+        return "login"
+    says_login = any(
+        _LOGIN_WORDS.search(_field_texts(n)) for n in tree.nodes if not n.editable
+    )
+    if says_login and any(_IDENTITY_FIELD.search(_field_texts(n)) for n in fields):
+        return "login"
+    return "form"
 
 
 class Navigator(Protocol):
@@ -52,7 +91,8 @@ _SCHEMA_HINT = (
     'Reply with JSON only: {"actions": [{"kind": "tap" | "input" | "back" | "scroll", '
     '"element_id": <int, required for tap/input>, "text": "<input only>", '
     '"direction": "up|down|left|right (scroll only)"}], "reason": "<one sentence>"}. '
-    "An input action taps the field and types the text. Use element ids from the "
+    'A scroll direction names where the content you want to see is: "down" reveals what is '
+    "further down. An input action taps the field and types the text. Use element ids from the "
     "hierarchy only. Return an empty actions list if there is nothing sensible to do."
 )
 

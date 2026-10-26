@@ -14,7 +14,10 @@ Module map (each layer only uses the ones above it):
   annotate.py    -- draw problem boxes onto screenshots
   navigator.py   -- optional LLM help for forms / getting unstuck
   explorer.py    -- the crawl loop (fast, no model in the common path)
-  judge.py       -- turns evidence into AuditFindings, concurrently with exploring
+  grouping.py    -- collapse findings with one root cause (occurrences + locations)
+  verify.py      -- adversarial second-look model call for model/animation findings
+  impact.py      -- impact score + reason, one-level severity nudge, ranking
+  judge.py      -- turns evidence into AuditFindings, concurrently with exploring
   orchestrator.py-- runs the whole audit across a condition matrix
 
 Platform-agnostic: depends on core.device.DeviceDriver and

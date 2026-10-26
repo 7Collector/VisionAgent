@@ -80,3 +80,34 @@ async def test_model_error_or_bad_shape_returns_empty() -> None:
     assert await _plan(LLMNavigator(FakeVision(VisionModelError("down")))) == []
     assert await _plan(LLMNavigator(FakeVision({"actions": "tap 3"}))) == []
     assert await _plan(LLMNavigator(FakeVision({}))) == []
+
+
+def _field(eid: int, text: str = "", rid: str = "", **kw: object) -> UiNode:
+    return UiNode(element_id=eid, class_name="android.widget.EditText", text=text, editable=True,
+                  role="text-field", resource_id=f"app:id/{rid}" if rid else "",
+                  bounds=Rect(left=0, top=eid * 100, right=100, bottom=eid * 100 + 50), **kw)  # type: ignore[arg-type]
+
+
+def _text(eid: int, text: str) -> UiNode:
+    return UiNode(element_id=eid, class_name="android.widget.TextView", text=text, role="text",
+                  bounds=Rect(left=0, top=eid * 100, right=100, bottom=eid * 100 + 50))
+
+
+def test_detect_form_kinds() -> None:
+    from visionagent.audit.navigator import detect_form
+
+    assert detect_form(TREE) == "login"  # email + password
+    # No password field, but the screen says "Sign in" and asks for a phone number (OTP flows).
+    assert detect_form(UiTree(nodes=[_text(1, "Sign in to continue"), _field(2, "Mobile number")])) == "login"
+    assert detect_form(UiTree(nodes=[_text(1, "Verify"), _field(2, "", rid="otp_input")])) == "login"
+    # A search box isn't a sign-in form; a disabled field doesn't count at all.
+    assert detect_form(UiTree(nodes=[_text(1, "Manage cities"), _field(2, "Enter location")])) == "form"
+    assert detect_form(UiTree(nodes=[_field(1, "Email", enabled=False)])) is None
+    assert detect_form(UiTree(nodes=[_text(1, "Passport number"), _field(2, "Passport number")])) == "form"
+    assert detect_form(UiTree(nodes=[_text(1, "Hello")])) is None
+
+
+async def test_scroll_direction_semantics_in_prompt() -> None:
+    vision = FakeVision({"actions": []})
+    await _plan(LLMNavigator(vision))
+    assert '"down" reveals what is further down' in vision.calls[0][0]

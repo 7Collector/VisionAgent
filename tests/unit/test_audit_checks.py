@@ -55,6 +55,9 @@ class TestMinTouchTarget:
         assert v[0].bbox == Rect(left=100, top=500, right=136, bottom=536)
         assert v[0].element_key == "view||Close"
         assert '"Close"' in v[0].detail
+        # structured measurements for grouping / impact ranking
+        assert v[0].metrics == {"role": "view", "w_dp": 36.0, "h_dp": 36.0, "min_dp": 48.0,
+                                "check": "min_touch_target"}
 
     def test_large_enough_passes(self):
         assert run(CheckKind.MIN_TOUCH_TARGET, [node(1, 100, 500, 200, 600, clickable=True)]) == []
@@ -111,6 +114,9 @@ class TestTextContrast:
         assert len(v) == 1
         assert "below 4.5:1" in v[0].title
         assert "#FFFFFF" in v[0].detail
+        m = v[0].metrics
+        assert m["check"] == "text_contrast" and m["role"] == "text" and m["bg"] == "#FFFFFF"
+        assert m["fg"].startswith("#") and m["ratio"] < m["limit"] == 4.5 and m["large"] is False
 
     def test_black_on_white_passes(self):
         img = white()

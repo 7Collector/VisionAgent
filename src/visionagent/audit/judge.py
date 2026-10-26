@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 from PIL import Image
 
 from visionagent.audit.evidence import EvidenceStore, to_jpeg
+from visionagent.audit.grouping import group_findings
+from visionagent.audit.impact import apply_impact, rank_key
 from visionagent.audit.models import (
     AuditFinding,
     CheckKind,
@@ -19,6 +21,7 @@ from visionagent.audit.models import (
     Screen,
     Transition,
 )
+from visionagent.audit.verify import Evidence, verify_findings
 from visionagent.core.diagnostics import CrashEvent, CrashKind, DeviceCondition, FrameStats
 from visionagent.core.models import Rect, Severity, UiNode, UiTree
 from visionagent.llm.vision import VisionModel, VisionModelError
@@ -34,13 +37,15 @@ logger = logging.getLogger(__name__)
 # and the actual work -- deterministic checks in a worker thread, model
 # review behind a semaphore -- runs as background tasks. finalize() waits for
 # all of it, then does the whole-app passes that need every screen at once
-# (learned conventions, cross-screen consistency), dedupes, and assigns ids.
+# (learned conventions, cross-screen consistency), then turns the raw list
+# into the report's: root-cause grouping (audit/grouping.py), an adversarial
+# verification pass over model/animation findings (audit/verify.py), impact
+# scoring + ranking (audit/impact.py), and finally ids F001.. and annotation.
 #
 # Model review is strictly additive and best-effort: every failed call
 # becomes a note, never an exception, and the prompts push hard for "report
 # nothing when it's fine" -- a noisy report is one nobody reads twice.
 
-_SEVERITY_RANK = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2, Severity.LOW: 3}
 _SOURCE_ORDER = [
     FindingSource.CRASH,
     FindingSource.DETERMINISTIC,
@@ -51,6 +56,7 @@ _SOURCE_ORDER = [
     FindingSource.LEARNED,
 ]
 _SOURCE_RANK = {s: i for i, s in enumerate(_SOURCE_ORDER)}
+VERIFY_MAX_DIM = 1280
 
 MIN_CONFIDENCE = 0.5
 MAX_MODEL_FINDINGS_PER_SCREEN = 8
@@ -256,10 +262,13 @@ class Judge:
 
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self._tasks: set[asyncio.Task[None]] = set()
-        self._by_key: dict[str, AuditFinding] = {}
         self._screens: dict[str, _ScreenRecord] = {}
         self._model_rule_ids = {r.id for r in rules if r.enabled and r.check == CheckKind.MODEL}
         self._finalized = False
+        # Frames (already downscaled) + prompt lines of transitions that
+        # produced animation findings, kept for the verification pass.
+        self._animation_evidence: dict[int, Evidence] = {}
+        self.rejected: list[AuditFinding] = []  # dropped by verification
 
     # -- submission (event-loop thread, non-blocking) ---------------------------
 
@@ -336,11 +345,9 @@ class Judge:
                 ]
             )
             finding.dedupe_key = key
-        existing = self._by_key.get(key)
-        if existing is not None:
-            existing.occurrences += 1
-            return
-        self._by_key[key] = finding
+        # Repeats (same key) are kept: group_findings() in finalize collapses
+        # them -- deterministically, whatever order the tasks finished in --
+        # counting occurrences and recording every place it was seen.
         self.findings.append(finding)
 
     def _screen_key(self, rule_or_title: str, screen: Screen, element: str | None, bbox: Rect | None) -> str:
@@ -374,6 +381,8 @@ class Judge:
                     repro_steps=self._repro(screen.id),
                     condition=screen.condition,
                     dedupe_key=self._screen_key(rule_id or title.lower(), screen, element, bbox),
+                    element_key=str(element or ""),
+                    metrics=dict(getattr(v, "metrics", None) or {}),
                 )
             )
         if self.vision is not None:
@@ -469,6 +478,7 @@ class Judge:
                     condition=screen.condition,
                     confidence=confidence,
                     dedupe_key=self._screen_key(rule_id or title.lower(), screen, element, bbox),
+                    element_key=element or "",
                 )
             )
             kept += 1
@@ -514,8 +524,13 @@ class Judge:
                         repro_steps=self._repro(transition.from_screen, transition.action),
                         condition=transition.condition,
                         dedupe_key=self._transition_key(rule_id, transition),
+                        metrics=dict(getattr(v, "metrics", None) or {}),
                     )
                 )
+        # A burst with no visible change (a scroll at the end of a list) is
+        # not an animation; reviewing it only invites "nothing moved" reports.
+        if getattr(transition, "no_visible_change", False):
+            return
         if self.vision is not None and len(frames) >= 3:
             await self._animation_review(transition, frames)
 
@@ -586,11 +601,15 @@ class Judge:
         except Exception as e:  # noqa: BLE001
             self._note(f"animation review of transition {transition.index} failed: {e}")
             return
+        context = "\n\n".join(
+            [f"The action was: {what}. Frames:\n" + "\n".join(frame_lines), settle + "."]
+        )
         for item in _model_items(reply)[:MAX_MODEL_FINDINGS_PER_SCREEN]:
             confidence = _parse_confidence(item.get("confidence"))
             if confidence < MIN_CONFIDENCE:
                 continue
             title = str(item["title"]).strip()[:160]
+            self._animation_evidence[transition.index] = Evidence(images=images, context=context)
             self._add(
                 AuditFinding(
                     id="",
@@ -634,8 +653,24 @@ class Judge:
             self._note(f"convention learning failed: {e}")
         if model_passes and self.vision is not None and len(self._screens) >= 3:
             await self._consistency_review()
+        screens = self._all_screens()
+        self.findings = group_findings(self.findings, screens)
+        if model_passes and self.vision is not None:
+            await self._verify()
+        apply_impact(self.findings, screens, self._root_screen())
         self._assign_ids()
         await asyncio.to_thread(self._annotate_all)
+
+    def finalize_fast(self) -> None:
+        """Interrupted *during* finalize(): no more awaiting, no model calls,
+        no annotation -- just group, rank and number what's already been
+        found so a partial report can still be written. Findings that
+        finalize() had already processed are fine to process again."""
+        self.cancel_pending()
+        screens = self._all_screens()
+        self.findings = group_findings(self.findings, screens)
+        apply_impact(self.findings, screens, self._root_screen())
+        self._assign_ids()
 
     def cancel_pending(self) -> None:
         for task in list(self._tasks):
@@ -691,6 +726,7 @@ class Judge:
                     repro_steps=self._repro(o.screen_id),
                     condition=record.screen.condition,
                     dedupe_key=self._screen_key(o.learned_rule_id, record.screen, o.element_key, o.bbox),
+                    element_key=str(o.element_key or ""),
                 )
             )
 
@@ -771,15 +807,54 @@ class Judge:
                 )
             )
 
-    def _assign_ids(self) -> None:
-        self.findings.sort(
-            key=lambda f: (
-                _SEVERITY_RANK[f.severity],
-                _SOURCE_RANK[f.source],
-                f.screen_id or "~",
-                f.transition_index if f.transition_index is not None else -1,
-            )
+    def _all_screens(self) -> dict[str, Screen]:
+        screens = {s.id: s for s in getattr(getattr(self.app_map, "map", None), "screens", None) or []}
+        for sid, record in self._screens.items():
+            screens.setdefault(sid, record.screen)
+        return screens
+
+    def _root_screen(self) -> str | None:
+        return getattr(getattr(self.app_map, "map", None), "root_screen", None) or None
+
+    async def _verify(self) -> None:
+        assert self.vision is not None
+        result = await verify_findings(
+            self.findings, vision=self.vision, semaphore=self._sem, load_evidence=self._verification_evidence
         )
+        self.findings = result.kept
+        self.rejected = result.rejected
+        for n in result.notes:
+            self._note(n)
+
+    async def _verification_evidence(self, f: AuditFinding) -> Evidence | None:
+        if f.source == FindingSource.ANIMATION:
+            return self._animation_evidence.get(f.transition_index) if f.transition_index is not None else None
+        record = self._screens.get(f.screen_id or "")
+        if record is None:
+            return None
+
+        def load() -> Evidence:
+            raw = self.evidence.read(record.screenshot)
+            images = [to_jpeg(raw, max_dim=VERIFY_MAX_DIM, quality=85)]
+            context = ""
+            if f.bbox is not None:
+                box = _to_image_space(f.bbox, record.screen, raw)
+                try:
+                    images.append(
+                        to_jpeg(_annotate(raw, [(box, "reported")]), max_dim=VERIFY_MAX_DIM, quality=85)
+                    )
+                except Exception as e:  # noqa: BLE001 -- the plain screenshot still lets it verify
+                    logger.debug("couldn't outline %r for verification: %s", f.title, e)
+                context = (
+                    f"The reported area is [{f.bbox.left},{f.bbox.top}]-[{f.bbox.right},{f.bbox.bottom}] "
+                    f"in a {record.screen.width}x{record.screen.height} screen."
+                )
+            return Evidence(images=images, context=context)
+
+        return await asyncio.to_thread(load)
+
+    def _assign_ids(self) -> None:
+        self.findings.sort(key=lambda f: (*rank_key(f)[:2], _SOURCE_RANK[f.source], *rank_key(f)[2:]))
         for i, f in enumerate(self.findings, start=1):
             f.id = f"F{i:03d}"
 
@@ -793,8 +868,14 @@ class Judge:
                 if screenshot not in cache:
                     cache = {screenshot: self.evidence.read(screenshot)}  # one screen at a time
                 label = f"{f.id} {f.rule_id or f.title}"[:60]
-                box = _to_image_space(f.bbox, self._screens[f.screen_id].screen, cache[screenshot])
-                rel = self.evidence.save_annotated(f.id, _annotate(cache[screenshot], [(box, label)]))
+                screen = self._screens[f.screen_id].screen
+                boxes = [(_to_image_space(f.bbox, screen, cache[screenshot]), label)]
+                # Other occurrences on the same screen (one text style failing
+                # on several rows) are outlined too, labelled with the id only.
+                for loc in f.locations[1:]:
+                    if loc.screen_id == f.screen_id and loc.bbox is not None and loc.bbox != f.bbox:
+                        boxes.append((_to_image_space(loc.bbox, screen, cache[screenshot]), f.id))
+                rel = self.evidence.save_annotated(f.id, _annotate(cache[screenshot], boxes))
             except Exception as e:  # noqa: BLE001
                 self._note(f"couldn't annotate {f.id}: {e}")
                 continue

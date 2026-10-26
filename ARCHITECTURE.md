@@ -255,15 +255,29 @@ list_packages()`) for the frontend's app picker; `POST /api/runs` accepts an
 optional `project_id`, in which case `RunManager.start()` loads the `Project`
 and defaults the run's goal to `project.long_term_goal` if none is given.
 
+**Audits in the web UI**: `web/audits.py`'s `AuditManager` is the web
+counterpart of `cli audit` (same prepare -> start_probe -> run_audit ->
+stop_probe sequence, as a background task); one audit at a time, progress
+fanned out over a `RunEventBus` (`/api/audits/{id}/events`, MODEL_TEXT per
+progress line, RUN_FINISHED with status). Finished audits are read back from
+`audits_dir` (`list_audit_summaries`/`read_audit`), and evidence files are
+served by the `/audits` static mount (proxied by Vite like `/runs`). Runs
+and audits veto each other per device: `RunManager.is_device_busy` /
+`AuditManager(is_device_busy=...)` are wired together in `app.py`.
+`PATCH /api/projects/{id}` accepts `design_rules`/`avoid_labels`.
+
 `web/frontend/` is a standalone Vite+React+TS project (`npm install`/`npm run
 dev`/`npm run build` inside it) — the Vite dev server proxies `/api` to the
 FastAPI backend (`vite.config.ts`); `npm run build`'s output is served
 directly by `visionagent-web` in production (no separate frontend process;
 `app.py` adds a 404→`index.html` fallback so client-side routes survive a
 hard refresh). It's a `react-router-dom` app: `/` is a marketing landing
-page, `/app` is the projects dashboard (also where a one-off, project-less
-"quick run" lives), `/app/projects/new` and `/app/projects/:id` create/edit a
-`Project` and show its `MemoryPanel`/run history, and `/app/runs/:id` is the
+page, `/app` is the audits home (`AuditsHome`), `/app/audits/:id` is an
+audit (`AuditView`: live progress + device mirror while running, then a
+findings browser with evidence/filmstrips/repro steps, screens, performance
+and rules tabs), `/app/projects` is the projects list, `/app/projects/:id`
+is a project with Audits / Design rules (`DesignRulesEditor`) / Goal
+workflows / Settings tabs, and `/app/runs/:id` is the
 live run view (`LiveScreen` + `Timeline`, both event-stream-driven via
 `useRunEvents`, plus `PlanPanel` reading the latest `plan_updated` event).
 Styling follows the Linear design tokens in `index.css` (`--canvas`,
@@ -299,15 +313,19 @@ judgement slow and thorough:
   `drivers/android/assets/visionagent-probe.apk`; host side
   `drivers/android/probe.py`): an instrumentation APK holding one long-lived
   `UiAutomation`, serving `ping`/`hierarchy`/`screenshot`/`settle` over a
-  token-protected abstract socket reached through `adb forward`. Measured on
+  token-protected abstract socket (`visionagent_probe_<random suffix>`, new
+  per start, so nothing can squat it) reached through `adb forward`. Measured on
   a real tablet: hierarchy ~2.5s → ~0.06s, screenshot ~0.85s+ (PNG) → ~0.11s
   (JPEG), settle bursts at ~13fps. `cli audit` starts it (`--no-probe` to
   skip) and stops it in `finally`. While it runs it owns the device's single
   UiAutomation connection, so `uiautomator dump` can't run alongside it --
-  `AndroidDriver` therefore *stops* the probe on any probe error before
-  falling back, and `start_probe()` force-stops leftovers first. Its command
+  `AndroidDriver` therefore *stops* the probe on any probe error, restarts it
+  at most twice per driver, then falls back for good; `start_probe()`
+  force-stops leftovers first and rejects a probe whose `ping` version !=
+  `PROBE_VERSION_CODE`. Its command
   set is closed and read-only (no shell, no input, no files); keep it that
-  way. Bump `versionCode` in the manifest **and** `PROBE_VERSION_CODE` when
+  way. Bump `versionCode` in the manifest, `VERSION` in the Java **and**
+  `PROBE_VERSION_CODE` together when
   changing it, so existing installs get replaced. Xiaomi/HyperOS needs
   Developer options → "Install via USB" for the install.
 - **Judge** (`judge.py`) consumes the explorer's callbacks as asyncio tasks

@@ -174,8 +174,8 @@ export function RunView() {
               ← Back to project
             </Link>
           ) : (
-            <Link to="/app" className="breadcrumb">
-              ← Projects
+            <Link to="/app/runs" className="breadcrumb">
+              ← Goal runs
             </Link>
           )}
           <h1 className="page-title">

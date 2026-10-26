@@ -65,11 +65,17 @@ class FakeDiagnostics:
         self.unsupported = unsupported or set()
         self.applied: list[DeviceCondition] = []
         self.restores = 0
+        self.order: list[str] = []
+
+    def drain_crashes(self, package: str) -> list[CrashEvent]:
+        self.order.append("drain")
+        return []
 
     def density_dpi(self) -> int:
         return 320
 
     def cold_start_ms(self, package: str) -> int | None:
+        self.order.append("cold_start")
         return 850
 
     def apply_condition(self, condition: DeviceCondition, package: str) -> None:
@@ -206,8 +212,10 @@ class TestRunAudit:
 
         assert len(report.crashes) == 2
         crash_findings = [f for f in report.findings if f.source == FindingSource.CRASH]
-        assert len(crash_findings) == 2  # different conditions => not collapsed
-        assert all(f.severity == Severity.CRITICAL for f in crash_findings)
+        # the same crash under two conditions is one root cause, seen twice
+        [crash] = crash_findings
+        assert crash.severity == Severity.CRITICAL and crash.occurrences == 2
+        assert len({loc.condition for loc in crash.locations}) == 2
         assert report.findings[0].id == "F001"
 
         audit_dir = tmp_path / "a1"
@@ -226,6 +234,28 @@ class TestRunAudit:
         assert [c.status for c in report.conditions] == ["aborted", "completed"]
         assert "device went away" in report.conditions[0].reason
         assert diag.restores == 2
+
+    async def test_interrupt_while_judging_still_writes_partial_report(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def interrupted_finalize(self: Any, **kwargs: Any) -> None:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(orchestrator.Judge, "finalize", interrupted_finalize)
+        with pytest.raises(asyncio.CancelledError):
+            await _audit(tmp_path)
+        on_disk = json.loads((tmp_path / "a1" / "audit.json").read_text())
+        assert on_disk["conditions"][0]["condition"] == "default"
+        assert any("interrupted while judging" in n for n in on_disk["notes"])
+        assert [f["id"] for f in on_disk["findings"]] == [f"F{i:03d}" for i in range(1, len(on_disk["findings"]) + 1)]
+        assert on_disk["findings"]  # the crash/jank found before the interrupt survive
+
+    async def test_crash_baseline_taken_before_first_cold_start(self, tmp_path: Path) -> None:
+        # drain_crashes' first call is a baseline; if the explorer made it,
+        # a crash during the cold start would be absorbed, never reported.
+        diag = FakeDiagnostics()
+        await _audit(tmp_path, diagnostics=diag)
+        assert diag.order[:2] == ["drain", "cold_start"]
 
     async def test_without_diagnostics(self, tmp_path: Path) -> None:
         driver = FakeDriver()

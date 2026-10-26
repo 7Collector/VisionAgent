@@ -26,7 +26,7 @@ export function AllRuns() {
     <>
       <div className="page-header">
         <div>
-          <Link to="/app" className="breadcrumb">
+          <Link to="/app/projects" className="breadcrumb">
             ← Projects
           </Link>
           <h1 className="page-title">All runs</h1>

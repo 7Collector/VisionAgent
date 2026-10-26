@@ -36,12 +36,17 @@ from visionagent.core.models import (
 PKG = "com.example.app"
 BROWSER = "com.android.chrome"
 LAUNCHER = "com.android.launcher"
+FOREIGN = "com.miui.bugreport"
 W, H = 1080, 2400
 EMAIL = "qa@example.com"
 PASSWORD = "hunter2-secret"
 
 PAGE_1 = ["Algebra", "Biology", "Chemistry"]
 PAGE_2 = ["Drama", "Economics", "French"]
+PAGE_3 = ["Geography", "History"]
+# Marker on a page: instead of a subject row, a distinct "Archived" button
+# (its own template) that leads to a new screen -- only reachable by scrolling.
+ARCHIVED = "<archived>"
 
 
 class FakeClock:
@@ -129,11 +134,23 @@ class FakeApp:
     launches: int = 0
     stops: int = 0
     typed: list[str] = field(default_factory=list)
+    pages: list[list[str]] = field(default_factory=lambda: [PAGE_1, PAGE_2])
+    # The whole app sits behind a sign-in screen until logged in.
+    gated: bool = False
+    # Relaunching keeps the session (like most apps); False = signed out on launch.
+    session_persists: bool = True
+    oldies_back_stuck: bool = False
+    end_toast: bool = False  # "No more items" after scrolling past the end
+    foreign_taps: list[str] = field(default_factory=list)  # taps that landed on another app's screen
+    with_feedback: bool = False  # Home has "Feedback", which opens another package's activity
 
     def render(self) -> tuple[UiTree, dict[int, str]]:
         b = TreeBuilder()
         if self.current != PKG:
             b.add("android.widget.TextView", (0, 300, W, 400), text=f"{self.current} content", role="text")
+            # Something tappable, so a crawler that wrongly acts here is caught.
+            b.button("Withdraw", 600, "foreign:withdraw")
+            b.button("Every time", 800, "foreign:every-time")
             return b.tree(), b.actions
         name, arg = self.stack[-1]
         if name == "home":
@@ -141,6 +158,8 @@ class FakeApp:
             b.button("Assignments", 400, "push:assignments")
             b.button("Settings", 600, "push:settings")
             b.button("Help center", 800, "external")
+            if self.with_feedback:
+                b.button("Feedback", 1200, "foreign")
             b.button("Profile", 1000, "profile")
         elif name == "assignments":
             b.toolbar("Assignments")
@@ -148,9 +167,13 @@ class FakeApp:
                 "androidx.recyclerview.widget.RecyclerView", (0, 300, W, H), rid="list", role="list",
                 scrollable=True,
             )
-            items = PAGE_1 if self.list_page == 0 else PAGE_2
+            items = self.pages[self.list_page]
             for i, subject in enumerate(items):
                 top = 320 + i * 300
+                if subject == ARCHIVED:
+                    b.add("android.widget.Button", (100, top + 40, 980, top + 200), text="Archived",
+                          rid="archive_btn", role="button", parent=lst, action="push:archive")
+                    continue
                 row = b.add(
                     "android.widget.LinearLayout", (0, top, W, top + 280), rid="row", role="button",
                     parent=lst, action=f"push:detail:{subject}",
@@ -159,6 +182,18 @@ class FakeApp:
                       rid="title", role="text", parent=row)
                 b.add("android.widget.TextView", (40, top + 140, 900, top + 240),
                       text=f"Due in {i + 2} days", rid="due", role="text", parent=row)
+            if self.end_toast:
+                b.add("android.widget.TextView", (200, 2250, 880, 2330), text="No more items", role="text")
+        elif name == "archive":
+            b.toolbar("Archive")
+            b.button("Old items", 400, "push:oldies")
+            b.button("Trash bin", 600, "push:trash")
+        elif name == "oldies":
+            b.toolbar("Old items")
+            b.add("android.widget.TextView", (40, 400, 1000, 500), text="Nothing here", role="text")
+        elif name == "trash":
+            b.toolbar("Trash")
+            b.add("android.widget.TextView", (40, 400, 1000, 500), text="Trash is empty", role="text")
         elif name == "detail":
             b.toolbar("Assignment")
             b.add("android.widget.TextView", (40, 400, 1000, 500), text=arg, rid="subject", role="text")
@@ -173,6 +208,8 @@ class FakeApp:
             b.button("About", 1000, "push:about")
         elif name == "about":
             b.toolbar("About")
+            b.add("android.widget.ImageButton", (0, 120, 100, 240), role="image-button", action="back_btn",
+                  content_desc="Navigate up")
             b.add("android.widget.TextView", (40, 400, 1000, 500), text="Version 1.2.3", role="text")
         elif name == "login":
             b.toolbar("Sign in")
@@ -188,6 +225,7 @@ class FakeApp:
         elif name == "account":
             b.toolbar("Account")
             b.add("android.widget.TextView", (40, 400, 1000, 500), text=f"Signed in as {EMAIL}", role="text")
+            b.button("Sign out", 600, "signout", rid="btn_sign_out")
         return b.tree(), b.actions
 
     def push(self, name: str, arg: str = "") -> None:
@@ -207,7 +245,11 @@ class FakeApp:
             return
         node = hits[-1]
         action = actions[node.element_id]
+        if self.current != PKG:
+            self.foreign_taps.append(action)
+            return
         self.taps.append(action)
+        self.end_toast = False
         if action == "signout":
             self.forbidden_taps.append(action)
             return
@@ -216,6 +258,11 @@ class FakeApp:
             self.push(name, rest[0] if rest else "")
         elif action == "external":
             self.current = BROWSER
+            self.anim_remaining = 2
+        elif action == "foreign":
+            # Like Weather -> com.miui.bugreport: another package's activity
+            # on top; BACK returns to the app.
+            self.current = FOREIGN
             self.anim_remaining = 2
         elif action == "profile":
             self.push("account" if self.logged_in else "login")
@@ -227,23 +274,29 @@ class FakeApp:
                 CrashEvent(kind=CrashKind.CRASH, package=PKG, timestamp=1.0,
                            headline="java.lang.IllegalStateException: boom")
             )
+        elif action == "back_btn":
+            self.back()
         elif action.startswith("focus:"):
             self.focused = action.split(":", 1)[1]
         elif action == "login":
             if self.fields.get("email") == EMAIL and self.fields.get("password") == PASSWORD:
                 self.logged_in = True
-                self.stack[-1] = ("account", "")
+                self.stack[-1] = ("home", "") if self.gated else ("account", "")
+                self.fields = {}
+                self.focused = ""
                 self.anim_remaining = 2
             else:
                 self.login_error = True
 
     def back(self) -> None:
-        if self.current == BROWSER:
+        if self.current in (BROWSER, FOREIGN):
             self.current = PKG
             return
         if self.current != PKG:
             return
         if self.stack[-1][0] == "detail" and self.detail_back_stuck:
+            return
+        if self.stack[-1][0] == "oldies" and self.oldies_back_stuck:
             return
         if len(self.stack) == 1:
             self.current = LAUNCHER
@@ -255,7 +308,7 @@ class FakeApp:
         if self.current != PKG:
             return self.current
         name, arg = self.stack[-1]
-        return f"{name}:{arg}:{self.list_page}:{self.dark}:{self.login_error}:{len(self.fields)}"
+        return f"{name}:{arg}:{self.list_page}:{self.dark}:{self.login_error}:{len(self.fields)}:{self.end_toast}"
 
     def screenshot(self) -> bytes:
         self.shots += 1
@@ -279,6 +332,7 @@ class FakeAppDriver(DeviceDriver):
     def __init__(self, app: FakeApp, clock: FakeClock) -> None:
         self.app = app
         self.clock = clock
+        self.scrolls: list[ScrollDirection] = []
 
     def info(self) -> DeviceInfo:
         return DeviceInfo(serial="fake", platform="fake", screen_width=W, screen_height=H)
@@ -304,8 +358,17 @@ class FakeAppDriver(DeviceDriver):
         return ActionResult(ok=True)
 
     def scroll(self, direction: ScrollDirection, x: int, y: int) -> ActionResult:
-        if self.app.current == PKG and self.app.stack[-1][0] == "assignments" and direction == ScrollDirection.DOWN:
-            self.app.list_page = 1
+        # Like the real driver, `direction` is the finger's: UP swipes up and
+        # reveals what's further down the list.
+        self.scrolls.append(direction)
+        self.app.end_toast = False
+        if self.app.current == PKG and self.app.stack[-1][0] == "assignments":
+            last = len(self.app.pages) - 1
+            if direction == ScrollDirection.UP:
+                self.app.end_toast = self.app.list_page == last
+                self.app.list_page = min(self.app.list_page + 1, last)
+            elif direction == ScrollDirection.DOWN:
+                self.app.list_page = max(self.app.list_page - 1, 0)
         return ActionResult(ok=True)
 
     def press(self, key: NavKey) -> ActionResult:
@@ -319,9 +382,13 @@ class FakeAppDriver(DeviceDriver):
     def launch_app(self, package: str) -> ActionResult:
         self.app.launches += 1
         if self.app.current != PKG or not self.app.stack:
-            self.app.stack = [("home", "")]
+            if not self.app.session_persists:
+                self.app.logged_in = False
+            gate = self.app.gated and not self.app.logged_in
+            self.app.stack = [("login", "")] if gate else [("home", "")]
             self.app.login_error = False
             self.app.fields = {}
+            self.app.end_toast = False
         self.app.current = PKG
         return ActionResult(ok=True)
 
@@ -416,6 +483,7 @@ def make_harness(
     app: FakeApp | None = None,
     navigator: object | None = None,
     condition: DeviceCondition = DeviceCondition.DEFAULT,
+    credentials: dict[str, str] | None = None,
     **config_kw: object,
 ) -> Harness:
     app = app or FakeApp()
@@ -434,7 +502,7 @@ def make_harness(
         app_map=builder,
         evidence=EvidenceStore(tmp_path),
         navigator=navigator,  # type: ignore[arg-type]
-        credentials={"EMAIL": EMAIL, "PASSWORD": PASSWORD},
+        credentials={"EMAIL": EMAIL, "PASSWORD": PASSWORD} if credentials is None else credentials,
         on_screen=lambda s, tree, img: h.new_screens.append(s.id),
         on_transition=lambda t, frames: h.transitions.append((t.index, len(frames))),
         on_crash=lambda ev, sid: h.crashes.append((ev, sid)),
@@ -548,7 +616,7 @@ async def test_navigator_fills_login_and_credentials_are_redacted(tmp_path: Path
     result = await h.explorer.run()
 
     assert result.status == "completed", result.reason
-    assert any(c.startswith("This screen has input fields") for c in nav.calls)
+    assert any(c.startswith("This is a sign-in screen") for c in nav.calls)
     assert nav.seen_credentials == {"EMAIL": EMAIL, "PASSWORD": PASSWORD}
     assert h.app.typed[:2] == [EMAIL, PASSWORD]  # the device got the real values
     assert h.app.logged_in
@@ -661,3 +729,327 @@ def test_fake_list_pages_share_a_fingerprint(page: int) -> None:
     base = FakeApp(stack=[("assignments", "")])
     other = FakeApp(stack=[("assignments", "")], list_page=page)
     assert screen_fingerprint(base.render()[0], W, H) == screen_fingerprint(other.render()[0], W, H)
+
+
+# -- scrolling ---------------------------------------------------------------------
+
+
+def _scroll_app(**kw: object) -> FakeApp:
+    return FakeApp(pages=[PAGE_1, PAGE_2, [*PAGE_3, ARCHIVED]], **kw)  # type: ignore[arg-type]
+
+
+async def test_scrolling_reveals_offscreen_candidates_without_new_screens(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=_scroll_app())
+    result = await h.explorer.run()
+    assert result.status == "completed", result.reason
+
+    titles = [s.title for s in h.builder.map.screens]
+    # "Archived" is only on the third page of the list: scrolling found it.
+    assert "Archive" in titles and "push:archive" in h.app.taps
+    # Scrolling the list never created a second "Assignments" screen.
+    assert titles.count("Assignments") == 1
+    assignments = h.screen_named("Assignments")
+    scrolls = [t for t in h.builder.map.transitions if t.action.kind == ActionKind.SCROLL]
+    assert scrolls and all(t.from_screen == t.to_screen == assignments.id for t in scrolls)
+    assert {t.action.direction for t in scrolls} <= {"down", "up"}
+    # The driver got finger-direction gestures: UP reveals what's below.
+    assert h.driver.scrolls[0] == ScrollDirection.UP
+    # End of the list detected: Assignments scrolled at most a page past the
+    # end (the toast-only "scroll" that didn't move the list).
+    assert assignments.scroll_end_reached
+    assert assignments.scrolls == 2
+    # One scroll transition per screen+direction is kept as evidence; it moved
+    # the list, so it's a real animation.
+    assert not any(t.no_visible_change for t in h.builder.map.transitions)
+    # Scrolling to the end also showed the same row template (Drama...), which
+    # the group skip still applies to.
+    assert [t for t in h.app.taps if t.startswith("push:detail:")] == ["push:detail:Algebra", "push:detail:Biology"]
+
+
+async def test_scroll_at_end_of_list_is_flagged_no_visible_change(tmp_path: Path) -> None:
+    # A one-page list: the first scroll can't move it, only a toast outside
+    # the list appears. The transition is recorded but flagged so the judge
+    # doesn't review an overscroll as an animation.
+    h = make_harness(tmp_path, app=FakeApp(pages=[PAGE_1]))
+    await h.explorer.run()
+    assignments = h.screen_named("Assignments")
+    scrolls = [t for t in h.builder.map.transitions if t.action.kind == ActionKind.SCROLL]
+    assert len(scrolls) == 1 and scrolls[0].no_visible_change
+    assert scrolls[0].from_screen == scrolls[0].to_screen == assignments.id
+    assert assignments.scroll_end_reached and assignments.scrolls == 0
+    # Only one scroll was spent finding that out.
+    assert h.driver.scrolls == [ScrollDirection.UP]
+
+
+async def test_scroll_repro_steps_and_replay_after_relaunch(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=_scroll_app(oldies_back_stuck=True))
+    result = await h.explorer.run()
+    assert result.status == "completed", result.reason
+
+    archive = h.screen_by_title("Archive")
+    assert h.builder.repro_steps(archive) == [
+        f"Launch {PKG}",
+        'Tap "Assignments" (button)',
+        'Scroll down until "Archived" is visible',
+        'Tap "Archived" (button)',
+    ]
+    # BACK was stuck on "Old items": the explorer relaunched, replayed
+    # Home -> Assignments -> (scroll to find "Archived") -> Archive, and went
+    # on to the second Archive button.
+    assert h.app.stops >= 1
+    assert h.app.taps.count("push:archive") >= 2
+    assert {"Old items", "Trash"} <= {s.title for s in h.builder.map.screens}
+
+
+async def test_max_scrolls_zero_disables_exploratory_scrolling(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=_scroll_app(), max_scrolls_per_screen=0)
+    result = await h.explorer.run()
+    assert result.status == "completed", result.reason
+    assert "Archive" not in {s.title for s in h.builder.map.screens}
+    assert not h.driver.scrolls
+
+
+def test_scrolled_states_alias_to_one_screen(tmp_path: Path) -> None:
+    from visionagent.audit.appmap import AppMapBuilder as Builder
+
+    b = Builder(PKG)
+    t0 = _scroll_app(stack=[("assignments", "")]).render()[0]
+    s = b.add_screen(fingerprint="fp0", title="Assignments", activity="", screenshot="", width=W, height=H,
+                     condition=DeviceCondition.DEFAULT, tree=t0)
+    b.add_alias(s.id, "fp1")
+    assert b.find_screen("fp1", DeviceCondition.DEFAULT) is s
+    assert b.find_screen("fp1", DeviceCondition.DARK_MODE) is None
+    assert s.alt_fingerprints == ["fp1"]
+
+
+# -- sign-in -------------------------------------------------------------------------
+
+
+def _gated_app(**kw: object) -> FakeApp:
+    return FakeApp(gated=True, stack=[("login", "")], **kw)  # type: ignore[arg-type]
+
+
+def _assert_no_credentials_persisted(h: Harness) -> None:
+    dumped = h.builder.map.model_dump_json()
+    assert EMAIL not in dumped and PASSWORD not in dumped
+    for s in h.builder.map.screens:
+        assert EMAIL not in json.dumps(s.tree) and PASSWORD not in json.dumps(s.tree)
+        steps = "\n".join(h.builder.repro_steps(s.id))
+        assert EMAIL not in steps and PASSWORD not in steps
+    for f in h.evidence_dir.rglob("*"):
+        if f.is_file() and f.suffix in (".json", ".txt", ".html"):
+            text = f.read_text()
+            assert EMAIL not in text and PASSWORD not in text
+
+
+async def test_login_wall_is_passed_with_credentials_and_crawl_continues_inside(tmp_path: Path) -> None:
+    nav = FakeNavigator()
+    h = make_harness(tmp_path, app=_gated_app(), navigator=nav)
+    result = await h.explorer.run()
+
+    assert result.status == "completed", result.reason
+    assert result.login_walls == [] and "sign-in wall" not in result.reason
+    assert h.app.logged_in
+    assert nav.calls and nav.calls[0].startswith("This is a sign-in screen")
+    titles = {s.title for s in h.builder.map.screens}
+    assert {"Sign in", "Home", "Assignments", "Settings", "About", "Account"} <= titles
+    login = h.screen_named("Sign in")
+    assert login.login_form and login.id == h.builder.map.root_screen
+    # Never signed itself out (Settings and Account both have "Sign out"),
+    # and never tapped the in-app "Navigate up" (BACK does that).
+    assert h.app.forbidden_taps == [] and "signout" not in h.app.taps
+    assert "back_btn" not in h.app.taps
+    # The repro path into the app re-fills the form before "Log in".
+    assert h.builder.repro_steps(h.screen_by_title("Home")) == [
+        f"Launch {PKG}",
+        'Type into "Email"',
+        'Type into "Password"',
+        'Tap "Log in" (button)',
+    ]
+    _assert_no_credentials_persisted(h)
+
+
+async def test_login_replayed_from_recorded_fill_when_session_is_lost(tmp_path: Path) -> None:
+    nav = FakeNavigator()
+    app = _gated_app(session_persists=False, detail_back_stuck=True)
+    h = make_harness(tmp_path, app=app, navigator=nav)
+    result = await h.explorer.run()
+
+    assert result.status == "completed", result.reason
+    # Relaunching signed the app out; replay re-typed the real credentials
+    # (from memory, not from the redacted map) without asking the model again.
+    assert len([c for c in nav.calls if c.startswith("This is a sign-in screen")]) == 1
+    assert h.app.typed.count(EMAIL) >= 2 and h.app.typed.count(PASSWORD) >= 2
+    assert [t for t in h.app.taps if t.startswith("push:detail:")] == [
+        "push:detail:Algebra",
+        "push:detail:Biology",
+    ]
+    assert result.login_walls == []
+    _assert_no_credentials_persisted(h)
+
+
+async def test_login_wall_without_navigator_is_reported(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=_gated_app())
+    result = await h.explorer.run()
+
+    assert result.status == "completed"
+    login = h.screen_named("Sign in")
+    assert login.login_form
+    assert result.login_walls and result.login_walls[0] == login.id
+    assert "sign-in wall" in result.reason and "no navigator model" in result.reason
+    assert result.notes and "sign-in wall" in result.notes[0]
+    assert "Home" not in {s.title for s in h.builder.map.screens}
+    assert not h.app.logged_in and h.app.typed == []
+
+
+async def test_login_wall_without_credentials_is_reported(tmp_path: Path) -> None:
+    nav = FakeNavigator()
+    h = make_harness(tmp_path, app=_gated_app(), navigator=nav, credentials={})
+    result = await h.explorer.run()
+    assert "no credentials" in result.reason
+    assert nav.calls == []  # never asked to sign in with nothing
+    assert not h.app.logged_in
+
+
+async def test_failed_sign_in_is_reported_and_attempts_are_capped(tmp_path: Path) -> None:
+    nav = FakeNavigator()
+    h = make_harness(tmp_path, app=_gated_app(), navigator=nav,
+                     credentials={"EMAIL": EMAIL, "PASSWORD": "wrong-password"})
+    result = await h.explorer.run()
+    assert not h.app.logged_in
+    assert "didn't get past it" in result.reason
+    assert len([c for c in nav.calls if c.startswith("This is a sign-in screen")]) <= 2
+
+
+# -- prioritisation ------------------------------------------------------------------
+
+
+def _explorer_for_tree(tmp_path: Path) -> Explorer:
+    return make_harness(tmp_path).explorer
+
+
+def test_candidates_prefer_navigation_skip_back_and_defer_dismiss(tmp_path: Path) -> None:
+    from visionagent.audit.explorer import _Frontier
+
+    ex = _explorer_for_tree(tmp_path)
+    ex._screen_w, ex._screen_h = W, H
+    b = TreeBuilder()
+    b.add("android.widget.ImageButton", (0, 120, 100, 240), role="image-button", action="x",
+          content_desc="Navigate up")
+    b.button("Close", 300, "x")
+    for i, label in enumerate(["First row", "Second row", "Third row"]):
+        b.add("android.widget.LinearLayout", (0, 500 + i * 200, W, 680 + i * 200), text=label,
+              role="button", rid=f"row{i + 1}", action="x")
+    for i, tab in enumerate(["Home", "Search", "Inbox"]):
+        b.add("android.widget.FrameLayout", (i * 360, 2200, (i + 1) * 360, 2380), text=tab,
+              role="button", rid="bottom_item", action="x")
+    tree = b.tree()
+    labels = [c.label for c in ex._candidates(tree)]
+    assert "Navigate up" not in labels
+
+    fr = _Frontier()
+    order = []
+    for _ in range(len(labels)):
+        c = ex._next_candidate(fr, tree, "s001")
+        assert c is not None
+        order.append(c.label)
+        fr.tried.add(c.key)
+        fr.group_tried[c.group] = fr.group_tried.get(c.group, 0) + 1
+        fr.group_dests.setdefault(c.group, []).append(f"dest-{c.label}" if c.nav_rank == 0 else "same")
+    # Bottom-bar tabs first (navigation), then one row per row-group before
+    # its siblings (row1/row2/row3 resource ids are one group), "Close" last.
+    assert order[:3] == ["Home", "Search", "Inbox"]
+    assert order[3] == "First row"
+    assert order[-1] == "Close"
+
+
+def test_globally_known_navigation_is_not_retapped_everywhere(tmp_path: Path) -> None:
+    ex = _explorer_for_tree(tmp_path)
+    ex._global_dests["button|bottom_item|inbox"] = {("s001", "s009"), ("s002", "s009")}
+    assert ex._globally_known("button|bottom_item|inbox", "s003") == (True, True)
+    # One other screen isn't proof of global navigation: deprioritise only.
+    ex._global_dests["button||edit"] = {("s001", "s004")}
+    assert ex._globally_known("button||edit", "s003") == (False, True)
+    assert ex._globally_known("button||edit", "s001") == (False, False)
+
+
+async def test_no_back_chains_through_exhausted_screens(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=_scroll_app())
+    await h.explorer.run()
+    backs = [t for t in h.builder.map.transitions if t.action.kind == ActionKind.BACK]
+    by_id = {s.id: s for s in h.builder.map.screens}
+    # Every recorded BACK went somewhere that still had work to do at the time,
+    # so no BACK ever lands on a leaf screen like About/Trash.
+    assert not any(by_id[t.to_screen].title in ("About", "Trash", "Assignment") for t in backs if t.to_screen in by_id)
+
+
+# -- staying inside the target app ----------------------------------------------------
+
+
+async def test_unknown_foreground_app_never_counts_as_in_app(tmp_path: Path) -> None:
+    # Some devices' window dumps don't name the focused app. "" is unknown,
+    # not "still in the app": nothing is tapped, scrolled or registered, and
+    # the crawl stops with a clear reason.
+    h = make_harness(tmp_path)
+    h.driver.current_app = lambda: ""  # type: ignore[method-assign]
+    result = await h.explorer.run()
+    assert result.status == "aborted"
+    assert "not verifiably in the foreground" in result.reason
+    assert any("didn't report the foreground app" in n for n in result.notes)
+    assert h.builder.map.screens == [] and h.new_screens == []
+    assert h.app.taps == [] and h.driver.scrolls == []
+
+
+async def test_foreign_package_screens_are_never_crawled(tmp_path: Path) -> None:
+    h = make_harness(tmp_path, app=FakeApp(with_feedback=True), navigator=FakeNavigator())
+    result = await h.explorer.run()
+    assert result.status == "completed", result.reason
+    assert h.app.foreign_taps == []
+    assert not any(f"{FOREIGN} content" in json.dumps(s.tree) for s in h.builder.map.screens)
+    feedback = [t for t in h.builder.map.transitions if t.action.element and t.action.element.label == "Feedback"]
+    assert len(feedback) == 1 and feedback[0].to_screen == "external"
+    # ...and the crawl carried on inside the app afterwards.
+    assert {"Settings", "About"} <= {s.title for s in h.builder.map.screens}
+
+
+async def test_redirect_between_actions_is_caught_before_acting(tmp_path: Path) -> None:
+    # Another package comes to the front *after* a screen was checked and
+    # registered (a delayed intent): the check before the next action must
+    # catch it -- the tap must never land on the foreign screen.
+    h = make_harness(tmp_path)
+    original = h.explorer._on_screen
+    fired = {"done": False}
+
+    def on_screen(screen, tree, image) -> None:  # type: ignore[no-untyped-def]
+        assert original is not None
+        original(screen, tree, image)
+        if screen.title == "Settings" and not fired["done"]:
+            fired["done"] = True
+            h.app.current = FOREIGN
+
+    h.explorer._on_screen = on_screen
+    result = await h.explorer.run()
+    assert fired["done"]
+    assert result.status == "completed", result.reason
+    assert h.app.foreign_taps == []
+    assert not any(f"{FOREIGN} content" in json.dumps(s.tree) for s in h.builder.map.screens)
+    assert "About" in {s.title for s in h.builder.map.screens}
+
+
+def test_container_whose_tap_point_hits_an_avoided_child_is_skipped(tmp_path: Path) -> None:
+    # A popup menu row: an unlabelled clickable container around a clickable
+    # "Withdrawal of consent" text. The container has no label of its own,
+    # but tapping its center taps the avoided child -- skip both.
+    ex = _explorer_for_tree(tmp_path)
+    ex._screen_w, ex._screen_h = W, H
+    b = TreeBuilder()
+    row1 = b.add("android.widget.LinearLayout", (700, 200, 1000, 300), role="button", action="x")
+    b.add("android.widget.TextView", (720, 220, 980, 280), text="Privacy policy", role="text", parent=row1,
+          action="x")
+    row2 = b.add("android.widget.LinearLayout", (700, 300, 1000, 400), role="button", action="x")
+    b.add("android.widget.TextView", (720, 320, 980, 380), text="Withdrawal of consent", role="text",
+          parent=row2, action="x")
+    labels = {c.label for c in ex._candidates(b.tree())}
+    assert "Privacy policy" in labels
+    assert "Withdrawal of consent" not in labels
+    assert not any(c.node.element_id == row2 for c in ex._candidates(b.tree()))

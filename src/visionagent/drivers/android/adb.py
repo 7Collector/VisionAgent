@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 from collections.abc import Callable
 from enum import Enum
@@ -9,7 +10,7 @@ from visionagent.drivers.android.probe import (
     PROBE_APK,
     PROBE_COMPONENT,
     PROBE_PACKAGE,
-    PROBE_SOCKET,
+    PROBE_SOCKET_PREFIX,
 )
 
 # argv-based subprocess calls only. No shell=True, no string-interpolated commands,
@@ -100,8 +101,11 @@ class AdbClient:
     # -- state --------------------------------------------------------------
 
     def screen_size(self) -> tuple[int, int]:
+        """Effective size: the override when one is set (conditions like
+        SMALL_SCREEN/TABLET set one), else the physical size -- `wm size`
+        prints both lines when overridden."""
         out = self._run("shell", "wm", "size").decode("utf-8", errors="replace")
-        match = re.search(r"(\d+)x(\d+)", out)
+        match = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(r"(\d+)x(\d+)", out)
         if not match:
             raise AdbError(f"could not parse `wm size` output: {out!r}")
         return int(match.group(1)), int(match.group(2))
@@ -141,10 +145,17 @@ class AdbClient:
         return raw[start:]
 
     def current_activity(self) -> str:
-        out = self._run(
-            "shell", "dumpsys", "window", "windows"
-        ).decode("utf-8", errors="replace")
-        match = re.search(r"mCurrentFocus=.*?\{.*?\s([\w.]+)/([\w.$]+)\}", out)
+        """Package of the foreground app, or "" if it can't be determined --
+        callers must treat "" as unknown, never as "still in the app".
+
+        `dumpsys window windows` no longer prints mCurrentFocus on newer
+        builds (seen on HyperOS / Android 15), so read plain `dumpsys window`
+        and fall back to the resumed activity from the activity manager."""
+        out = self._run("shell", "dumpsys", "window").decode("utf-8", errors="replace")
+        match = _FOCUS_RE.search(out)
+        if match is None:
+            out = self._run("shell", "dumpsys", "activity", "activities").decode("utf-8", errors="replace")
+            match = _RESUMED_RE.search(out)
         return match.group(1) if match else ""
 
     def list_packages(self, third_party: bool = False) -> list[str]:
@@ -244,9 +255,13 @@ class AdbClient:
     def text(self, value: str, max_length: int = 500) -> None:
         if len(value) > max_length:
             raise AdbError(f"text too long ({len(value)} > {max_length})")
-        # `input text` treats spaces specially; %s is its escape for a literal space.
-        escaped = value.replace("%", "%25").replace(" ", "%s")
-        self._run("shell", "input", "text", escaped)
+        # `input text` treats spaces specially; %s is its escape for a literal
+        # space (it decodes nothing else, so `%` itself goes through as-is).
+        escaped = value.replace(" ", "%s")
+        # `adb shell a b c` joins its args into ONE string that the device
+        # runs through `sh -c`, so model/project-controlled text must be
+        # shell-quoted or `;`, `$(...)`, backticks etc. execute on the device.
+        self._run("shell", "input", "text", shlex.quote(escaped))
 
     def keyevent(self, android_keycode: str) -> None:
         # Callers pass a pre-validated NavKey -> keycode mapping; this method
@@ -455,18 +470,25 @@ class AdbClient:
         if "Success" not in out:
             raise AdbError(f"probe install failed: {' '.join(out.split())[:300]}")
 
-    def start_probe(self, token: str) -> subprocess.Popen[bytes]:
+    def start_probe(self, token: str, socket_suffix: str) -> subprocess.Popen[bytes]:
         """Spawns `am instrument -w` for the probe; it runs until the returned
         process is terminated or the probe is force-stopped."""
         if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
             raise AdbError("probe token must be 32-64 lowercase hex chars")
+        _check_socket_suffix(socket_suffix)
         return self._spawner(
-            [self.adb_path, "-s", self.serial, "shell", "am", "instrument", "-w", "-e", "token", token, PROBE_COMPONENT]
+            [
+                self.adb_path, "-s", self.serial, "shell", "am", "instrument", "-w",
+                "-e", "token", token, "-e", "socket", socket_suffix, PROBE_COMPONENT,
+            ]
         )
 
-    def forward_probe(self) -> int:
+    def forward_probe(self, socket_suffix: str) -> int:
         """`adb forward tcp:0 localabstract:<probe socket>`; returns the host port adb picked."""
-        out = self._run("forward", "tcp:0", f"localabstract:{PROBE_SOCKET}").decode("utf-8", errors="replace")
+        _check_socket_suffix(socket_suffix)
+        out = self._run("forward", "tcp:0", f"localabstract:{PROBE_SOCKET_PREFIX}{socket_suffix}").decode(
+            "utf-8", errors="replace"
+        )
         match = re.search(r"(\d+)", out)
         if not match:
             raise AdbError(f"could not parse `adb forward` output: {out!r}")
@@ -479,6 +501,17 @@ class AdbClient:
 
     def stop_probe(self) -> None:
         self._run("shell", "am", "force-stop", PROBE_PACKAGE)
+
+
+# "mCurrentFocus=Window{2ef0afd u0 com.pkg/com.pkg.Main}" (not "=null"), and
+# "topResumedActivity=ActivityRecord{9604 u0 com.pkg/.Main t1188}".
+_FOCUS_RE = re.compile(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z][\w.]*)/[^\s}]+")
+_RESUMED_RE = re.compile(r"(?:topResumedActivity|mResumedActivity|ResumedActivity):?\s*=?\s*ActivityRecord\{[^}]*?\s([A-Za-z][\w.]*)/")
+
+
+def _check_socket_suffix(suffix: str) -> None:
+    if not isinstance(suffix, str) or not re.fullmatch(r"[0-9a-f]{16,64}", suffix):
+        raise AdbError("probe socket suffix must be 16-64 lowercase hex chars")
 
 
 # -- diagnostics validation tables --------------------------------------------

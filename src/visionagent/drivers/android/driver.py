@@ -41,6 +41,8 @@ from visionagent.drivers.android.probe import (
 
 logger = logging.getLogger(__name__)
 
+_MAX_PROBE_RESTARTS = 2
+
 # NavKey -> Android keycode. Kept private so callers can only ever reach a key
 # through the validated NavKey enum, never a raw keycode string.
 _KEYCODES: dict[NavKey, str] = {
@@ -320,6 +322,7 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
         self._probe_process: subprocess.Popen[bytes] | None = None
         self._probe_port: int | None = None
         self._probe_connect = probe_connect
+        self._probe_restarts = 0
         self._screen_size: tuple[int, int] | None = None
         # Sticky: set once a dump fails with "could not get idle state" (see ui_tree).
         self._freeze_animators_for_dump = False
@@ -366,14 +369,16 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
             if self._adb.probe_version_code() != PROBE_VERSION_CODE:
                 logger.info("installing VisionAgent probe")
                 self._adb.install_probe()
-            token = secrets.token_hex(16)
-            self._probe_process = self._adb.start_probe(token)
-            self._probe_port = self._adb.forward_probe()
+            token, suffix = secrets.token_hex(16), secrets.token_hex(8)
+            self._probe_process = self._adb.start_probe(token, suffix)
+            self._probe_port = self._adb.forward_probe(suffix)
             client = ProbeClient(self._probe_connect(self._probe_port), token)
             deadline = time.monotonic() + timeout_s
             while True:
                 try:
-                    client.ping()
+                    version = client.ping()
+                    if version != PROBE_VERSION_CODE:
+                        raise AdbError(f"probe speaks v{version}, expected v{PROBE_VERSION_CODE}")
                     break
                 except ProbeError:
                     if time.monotonic() >= deadline or (
@@ -415,16 +420,25 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
         except AdbError:
             logger.debug("failed to force-stop probe", exc_info=True)
 
-    def _probe_failed(self, error: ProbeError) -> None:
-        # Stop it outright rather than retrying: a half-alive probe would
-        # still hold the UiAutomation connection the fallback dump needs.
-        logger.warning("probe failed, falling back to uiautomator/screencap: %s", error)
+    def _probe_failed(self, error: ProbeError) -> bool:
+        """Tears the probe down (a half-alive one would still hold the
+        UiAutomation connection the fallback dump needs), then restarts it --
+        at most _MAX_PROBE_RESTARTS times per driver, so a probe that keeps
+        dying degrades to uiautomator/screencap instead of flapping. True
+        means a fresh probe is up and the caller should retry through it."""
         self.stop_probe()
+        if self._probe_restarts < _MAX_PROBE_RESTARTS:
+            self._probe_restarts += 1
+            logger.warning("probe failed (%s); restarting (%d/%d)", error, self._probe_restarts, _MAX_PROBE_RESTARTS)
+            if self.start_probe():
+                return True
+        logger.warning("probe failed, falling back to uiautomator/screencap: %s", error)
+        return False
 
     # -- state ------------------------------------------------------------------
 
     def ui_tree(self) -> UiTree:
-        if self._probe is not None:
+        while self._probe is not None:
             try:
                 return _parse_probe_xml(self._probe.hierarchy())
             except ProbeError as e:
@@ -460,7 +474,7 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
         """Encoded image bytes of the current screen: a full-resolution JPEG
         from the probe when it's running, else PNG straight from
         `screencap -p`."""
-        if self._probe is not None:
+        while self._probe is not None:
             try:
                 return self._probe.screenshot(quality=90).image
             except ProbeError as e:
@@ -470,6 +484,8 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
     def capture_settled(
         self, *, max_wait_s: float, stable_ms: int, diff_threshold: float, max_frames: int
     ) -> SettledCapture | None:
+        # No retry on a restarted probe: the transition being settled is
+        # already over, so the caller's polling fallback is just as good.
         if self._probe is None:
             return None
         try:

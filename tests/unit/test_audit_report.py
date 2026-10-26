@@ -18,6 +18,7 @@ from visionagent.audit.models import (
     ConditionResult,
     DesignRule,
     ElementRef,
+    FindingLocation,
     FindingSource,
     LearnedRule,
     PerfSummary,
@@ -172,6 +173,44 @@ class TestRenderAuditHtml:
         (audit_dir / "screens" / "s001.jpg").unlink()
         html = render_audit_html(audit_dir).read_text()
         assert "Home" in html
+
+
+class TestGroupedFindings:
+    def test_locations_verified_and_impact_render(self, audit_dir: Path) -> None:
+        report = AuditReport.model_validate_json((audit_dir / "audit.json").read_text())
+        f = report.findings[0]
+        f.occurrences = 4
+        f.locations = [
+            FindingLocation(screen_id="s002", bbox=f.bbox, evidence="screens/s002.jpg", label="Units", detail="3.82:1"),
+            FindingLocation(screen_id="s001", evidence="screens/s001.jpg", label="About <app>", detail="3.86:1",
+                            condition=DeviceCondition.DARK_MODE, occurrences=3),
+        ]
+        f.impact, f.impact_reason, f.base_severity = 0.73, "medium base; on the root screen; raised to high", Severity.MEDIUM
+        f.severity = Severity.HIGH
+        model = report.findings[2]
+        model.verified, model.verification_note = True, "The heading is visibly lighter."
+        write_audit(report, audit_dir)
+
+        html = render_audit_html(audit_dir).read_text()
+        assert "4&times; on 2 screens" in html
+        assert 'href="#screen-s001"' in html and "About &lt;app&gt;" in html and "3.86:1" in html
+        assert "dark_mode" in html
+        assert "impact 73" in html and "Why this rank: medium base; on the root screen" in html
+        assert "raised from medium" in html
+        assert "badge-verified" in html and "The heading is visibly lighter." in html
+        # the other screen it happens on is shown as a thumbnail
+        card = html[html.index('id="F001"'):html.index('id="F002"')]
+        assert card.count('src="data:image/jpeg;base64,') == 2
+
+    def test_old_reports_without_new_fields_still_render(self, audit_dir: Path) -> None:
+        raw = json.loads((audit_dir / "audit.json").read_text())
+        for f in raw["findings"]:
+            for k in ("locations", "verified", "impact", "impact_reason", "base_severity", "group_key",
+                      "element_key", "metrics", "verification_note"):
+                f.pop(k, None)
+        (audit_dir / "audit.json").write_text(json.dumps(raw))
+        html = render_audit_html(audit_dir).read_text()
+        assert "Weak hierarchy" in html and "Why this rank" not in html
 
 
 def test_describe_action() -> None:

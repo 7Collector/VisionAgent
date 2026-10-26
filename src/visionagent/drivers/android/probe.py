@@ -23,8 +23,10 @@ from typing import Any, Protocol
 
 PROBE_PACKAGE = "ai.visionagent.probe"
 PROBE_COMPONENT = f"{PROBE_PACKAGE}/.ProbeInstrumentation"
-PROBE_SOCKET = "visionagent_probe"
-PROBE_VERSION_CODE = 1  # keep in sync with android/probe/AndroidManifest.xml
+# Abstract socket = PROBE_SOCKET_PREFIX + a per-run random suffix, so another
+# app can't squat a well-known name and receive the token / feed fake UI.
+PROBE_SOCKET_PREFIX = "visionagent_probe_"
+PROBE_VERSION_CODE = 2  # keep in sync with android/probe/AndroidManifest.xml (and VERSION in the Java)
 PROBE_APK = Path(__file__).parent / "assets" / "visionagent-probe.apk"
 
 _MAX_HEADER_BYTES = 1 << 20
@@ -159,6 +161,8 @@ class ProbeClient:
             if header_len > _MAX_HEADER_BYTES:
                 raise ProbeError(f"oversized header ({header_len} bytes)")
             header = json.loads(self._read(header_len))
+            if not isinstance(header, dict):
+                raise TypeError(f"header is not an object: {type(header).__name__}")
             if "error" in header:
                 raise ProbeError(f"{cmd}: {header['error']}")
             blobs = []
@@ -167,7 +171,7 @@ class ProbeClient:
                     raise ProbeError(f"bad blob size {size}")
                 blobs.append(self._read(int(size)))
             return header, blobs
-        except (OSError, ValueError, KeyError, struct.error) as e:
+        except (OSError, ValueError, KeyError, TypeError, struct.error) as e:
             # The stream is in an unknown state -- drop it; the next call reconnects.
             self.close()
             raise ProbeError(f"{cmd}: {e}") from e

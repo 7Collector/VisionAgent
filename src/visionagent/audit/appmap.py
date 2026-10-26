@@ -36,6 +36,15 @@ LABEL_MAX_CHARS = 40
 
 _DIGITS = re.compile(r"\d+")
 _SPACES = re.compile(r"\s+")
+# Transient chrome -- pull-to-refresh headers, spinners, "Updating..." --
+# comes and goes between two observations of the same screen, so it must not
+# contribute to the screen's identity.
+_TRANSIENT_RID = re.compile(r"refresh|loading|progress|shimmer|skeleton", re.IGNORECASE)
+_TRANSIENT_TEXT = re.compile(
+    r"^(loading|updating|refreshing|syncing|connecting|please wait|pull to refresh|release to refresh)\b"
+    r"|^\w+ing\b.{0,30}(\.\.\.|\u2026)$",
+    re.IGNORECASE,
+)
 
 
 def normalize_label(text: str) -> str:
@@ -58,6 +67,19 @@ def short_resource_id(resource_id: str) -> str:
 
 def node_label(node: UiNode) -> str:
     return node.text or node.content_desc
+
+
+def is_transient(node: UiNode) -> bool:
+    """Loading/refresh indicators: progress bars, refresh headers and
+    "Updating..."-style status text (never something you'd tap)."""
+    if "ProgressBar" in node.class_name or "ProgressIndicator" in node.class_name:
+        return True
+    if node.clickable or node.editable:
+        return False
+    if node.resource_id and _TRANSIENT_RID.search(short_resource_id(node.resource_id)):
+        return True
+    text = node_label(node).strip()
+    return bool(text) and len(text) <= 40 and bool(_TRANSIENT_TEXT.search(text))
 
 
 def element_key(node: UiNode, screen_w: int, screen_h: int) -> str:
@@ -139,7 +161,7 @@ def _chrome_texts(tree: UiTree, screen_h: int) -> list[str]:
 
     out: list[str] = []
     for n in tree.nodes:
-        if n.editable or not n.text or _in_status_bar(n, screen_h):
+        if n.editable or not n.text or _in_status_bar(n, screen_h) or is_transient(n):
             continue
         if n.bounds.top < screen_h * CHROME_FRACTION and not in_scrollable(n):
             out.append(normalize_label(n.text))
@@ -164,6 +186,12 @@ def screen_fingerprint(tree: UiTree, screen_w: int, screen_h: int) -> str:
     variants of list items don't matter. Chrome text (see _chrome_texts) is
     appended because Compose/Flutter trees often carry no resource-ids, and
     structure alone would merge distinct screens.
+
+    Scroll-stability: transient nodes (see is_transient) are ignored, and a
+    scrollable's children clipped by its edges (half scrolled in/out) don't
+    count. Scrolling a heterogeneous page can still change the value; the
+    explorer records that as an alias (Screen.alt_fingerprints) because a
+    scroll never navigates.
     """
     parents = parent_map(tree)
     children = children_map(tree, parents)
@@ -171,17 +199,26 @@ def screen_fingerprint(tree: UiTree, screen_w: int, screen_h: int) -> str:
     def shallow(n: UiNode) -> str:
         return f"{n.role}:{short_class(n.class_name)}:{short_resource_id(n.resource_id)}"
 
+    def clipped(k: UiNode, box: UiNode) -> bool:
+        b, c = k.bounds, box.bounds
+        return b.top < c.top or b.bottom > c.bottom or b.left < c.left or b.right > c.right
+
     def sig(n: UiNode, guard: int = 0) -> str:
-        kids = children.get(n.element_id, [])
+        kids = [k for k in children.get(n.element_id, []) if not is_transient(k)]
         if guard > 64 or not kids:
             return shallow(n)
         if n.scrollable:
-            parts = sorted({shallow(k) for k in kids})
+            whole = [k for k in kids if not clipped(k, n)] or kids
+            parts = sorted({shallow(k) for k in whole})
         else:
             parts = _collapse_runs([sig(k, guard + 1) for k in kids])
         return f"{shallow(n)}({','.join(parts)})"
 
-    roots = [n for n in tree.nodes if parents.get(n.element_id) is None and not _in_status_bar(n, screen_h)]
+    roots = [
+        n
+        for n in tree.nodes
+        if parents.get(n.element_id) is None and not _in_status_bar(n, screen_h) and not is_transient(n)
+    ]
     structure = ",".join(_collapse_runs([sig(r) for r in roots]))
     chrome = "|".join(_chrome_texts(tree, screen_h))
     return hashlib.sha1(f"{structure}||{chrome}".encode()).hexdigest()[:16]
@@ -260,6 +297,19 @@ def shortest_path(
     return None
 
 
+def expand_step(step: StepAction, package: str = "") -> list[str]:
+    """Human-readable lines for one recorded step, including what has to
+    happen first: re-filling the form fields (StepAction.fill) and scrolling
+    the element into view (StepAction.scroll_before)."""
+    lines = [describe_step(f, package) for f in step.fill]
+    el = step.element
+    if step.scroll_before > 0 and step.kind in (ActionKind.TAP, ActionKind.INPUT):
+        label = el.label.strip() if el else ""
+        lines.append(f'Scroll down until "{label}" is visible' if label else "Scroll down")
+    lines.append(describe_step(step, package))
+    return lines
+
+
 def describe_step(step: StepAction, package: str = "") -> str:
     el = step.element
     label = el.label.strip() if el else ""
@@ -295,10 +345,18 @@ class AppMapBuilder:
         return self._by_id.get(screen_id)
 
     def find_screen(self, fingerprint: str, condition: DeviceCondition) -> Screen | None:
+        """By fingerprint, or by an alias recorded with add_alias()."""
         for s in self.map.screens:
-            if s.fingerprint == fingerprint and s.condition == condition:
+            if s.condition == condition and (s.fingerprint == fingerprint or fingerprint in s.alt_fingerprints):
                 return s
         return None
+
+    def add_alias(self, screen_id: str, fingerprint: str) -> None:
+        """Another fingerprint of the same screen (e.g. scrolled to a
+        different position)."""
+        screen = self._by_id.get(screen_id)
+        if screen is not None and fingerprint != screen.fingerprint and fingerprint not in screen.alt_fingerprints:
+            screen.alt_fingerprints.append(fingerprint)
 
     def add_screen(
         self,
@@ -349,6 +407,7 @@ class AppMapBuilder:
         settle_ms: int,
         frame_stats: FrameStats | None,
         condition: DeviceCondition,
+        no_visible_change: bool = False,
     ) -> Transition:
         t = Transition(
             index=len(self.map.transitions),
@@ -360,6 +419,7 @@ class AppMapBuilder:
             settle_ms=settle_ms,
             frame_stats=frame_stats,
             condition=condition,
+            no_visible_change=no_visible_change,
         )
         self.map.transitions.append(t)
         return t
@@ -377,9 +437,10 @@ class AppMapBuilder:
 
     def repro_steps(self, screen_id: str, extra: StepAction | None = None) -> list[str]:
         steps = [f"Launch {self.package}"]
-        steps.extend(describe_step(s, self.package) for s in self.path_to(screen_id))
+        for s in self.path_to(screen_id):
+            steps.extend(expand_step(s, self.package))
         if extra is not None:
-            steps.append(describe_step(extra, self.package))
+            steps.extend(expand_step(extra, self.package))
         return steps
 
 

@@ -104,7 +104,7 @@ export function Dashboard() {
       <div className="page-header">
         <div>
           <h1 className="page-title">Projects</h1>
-          <p className="page-subtitle">Standing missions the agent works across many sessions.</p>
+          <p className="page-subtitle">An app plus everything the agent should know about it: your design rules, test credentials and goal workflows.</p>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--space-md)" }}>
           <span className={`device-chip ${devices.length > 0 ? "device-chip--online" : "device-chip--offline"}`}>

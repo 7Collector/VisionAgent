@@ -46,7 +46,7 @@ class FakeProbe:
         self.token = token
         self.requests: list[dict[str, Any]] = []
         self.handlers: dict[str, Callable[[dict[str, Any]], tuple[dict[str, Any], list[bytes]]]] = {
-            "ping": lambda r: ({"version": 1}, []),
+            "ping": lambda r: ({"version": PROBE_VERSION_CODE}, []),
             "hierarchy": lambda r: ({}, [XML.encode()]),
             "screenshot": lambda r: ({"width": 100, "height": 200}, [b"JPEG-full"]),
             "settle": lambda r: (
@@ -102,7 +102,7 @@ class TestProbeClient:
     def test_commands_round_trip(self) -> None:
         probe = FakeProbe()
         client = ProbeClient(probe.connect, TOKEN)
-        assert client.ping() == 1
+        assert client.ping() == PROBE_VERSION_CODE
         assert client.hierarchy() == XML
         shot = client.screenshot(quality=80)
         assert (shot.image, shot.width, shot.height) == (b"JPEG-full", 100, 200)
@@ -122,7 +122,7 @@ class TestProbeClient:
         client = ProbeClient(probe.connect, TOKEN)
         with pytest.raises(ProbeError, match="no root"):
             client.hierarchy()
-        assert client.ping() == 1
+        assert client.ping() == PROBE_VERSION_CODE
         assert probe.connections == 2
 
     def test_wrong_token_is_rejected(self) -> None:
@@ -176,7 +176,8 @@ class ScriptedRunner:
         self.calls.append(list(argv))
         if any(argv[: len(p)] == p for p in self.failing):
             return subprocess.CompletedProcess(args, 1, stdout=b"", stderr=b"boom")
-        return subprocess.CompletedProcess(args, 0, stdout=self.outputs.get(argv, "").encode(), stderr=b"")
+        key = _FORWARD_ARGV if argv[:2] == _FORWARD_ARGV[:2] else argv  # socket suffix is random per run
+        return subprocess.CompletedProcess(args, 0, stdout=self.outputs.get(key, "").encode(), stderr=b"")
 
 
 class FakeProcess:
@@ -194,7 +195,8 @@ class FakeProcess:
 
 
 _VERSION_ARGV = ("shell", "pm", "list", "packages", "--show-versioncode", PROBE_PACKAGE)
-_FORWARD_ARGV = ("forward", "tcp:0", "localabstract:visionagent_probe")
+_FORWARD_ARGV = ("forward", "tcp:0", "localabstract:visionagent_probe_<suffix>")
+SUFFIX = "cd" * 8
 
 
 class TestAdbProbeMethods:
@@ -219,9 +221,12 @@ class TestAdbProbeMethods:
     def test_start_probe_argv(self) -> None:
         spawned: list[list[str]] = []
         adb = AdbClient("serial1", runner=ScriptedRunner(), spawner=lambda a: spawned.append(a) or FakeProcess())  # type: ignore[func-returns-value]
-        adb.start_probe(TOKEN)
+        adb.start_probe(TOKEN, SUFFIX)
         assert spawned == [
-            ["adb", "-s", "serial1", "shell", "am", "instrument", "-w", "-e", "token", TOKEN, PROBE_COMPONENT]
+            [
+                "adb", "-s", "serial1", "shell", "am", "instrument", "-w",
+                "-e", "token", TOKEN, "-e", "socket", SUFFIX, PROBE_COMPONENT,
+            ]
         ]
 
     @pytest.mark.parametrize(
@@ -231,12 +236,24 @@ class TestAdbProbeMethods:
         spawned: list[list[str]] = []
         adb = AdbClient("x", runner=ScriptedRunner(), spawner=lambda a: spawned.append(a) or FakeProcess())  # type: ignore[func-returns-value]
         with pytest.raises(AdbError):
-            adb.start_probe(token)
+            adb.start_probe(token, SUFFIX)
         assert spawned == []
+
+    @pytest.mark.parametrize("suffix", ["", "cd" * 4, "CD" * 8, SUFFIX + ";id", SUFFIX + " x", "cd" * 33])
+    def test_rejects_bad_socket_suffixes(self, suffix: str) -> None:
+        spawned: list[list[str]] = []
+        runner = ScriptedRunner()
+        adb = AdbClient("x", runner=runner, spawner=lambda a: spawned.append(a) or FakeProcess())  # type: ignore[func-returns-value]
+        with pytest.raises(AdbError):
+            adb.start_probe(TOKEN, suffix)
+        with pytest.raises(AdbError):
+            adb.forward_probe(suffix)
+        assert spawned == [] and runner.calls == []
 
     def test_forward_parses_port(self) -> None:
         runner = ScriptedRunner({_FORWARD_ARGV: "38411\n"})
-        assert AdbClient("x", runner=runner).forward_probe() == 38411
+        assert AdbClient("x", runner=runner).forward_probe(SUFFIX) == 38411
+        assert runner.calls == [["forward", "tcp:0", f"localabstract:visionagent_probe_{SUFFIX}"]]
 
     @pytest.mark.parametrize("port", [0, 70000, "1234", -1])
     def test_remove_forward_validates_port(self, port: Any) -> None:
@@ -250,7 +267,8 @@ class TestAdbProbeMethods:
 
 
 class TokenLearningProbe(FakeProbe):
-    """Accepts the first token it sees (the driver generates a random one)."""
+    """Accepts the first token each connection sends (the driver generates a
+    random one per probe start, so a restarted probe means a new token)."""
 
     def __init__(self) -> None:
         super().__init__(token="")
@@ -258,11 +276,12 @@ class TokenLearningProbe(FakeProbe):
 
     def _serve(self, conn: socket.socket) -> None:
         with conn, conn.makefile("rb") as reader:
+            first = True
             for line in reader:
                 req = json.loads(line)
                 self.requests.append(req)
-                if self.learned is None:
-                    self.learned = req["token"]
+                if first:
+                    self.learned, first = req["token"], False
                 if req["token"] != self.learned:
                     self._send(conn, {"error": "unauthorized"}, [])
                     return
@@ -358,13 +377,32 @@ class TestDriverProbe:
         assert processes_seen[0].terminated
         assert ["forward", "--remove", "tcp:38411"] in runner.calls
 
+    def test_version_mismatch_falls_back(self) -> None:
+        probe = TokenLearningProbe()
+        probe.handlers["ping"] = lambda r: ({"version": PROBE_VERSION_CODE - 1}, [])
+        driver, _, processes = make_probe_driver(probe)
+        assert not driver.start_probe(sleep=lambda s: None)
+        assert processes[0].terminated
+
+    def test_probe_restarts_after_a_transient_failure(self) -> None:
+        probe = TokenLearningProbe()
+        driver, runner, processes = make_probe_driver(probe)
+        assert driver.start_probe(sleep=lambda s: None)
+        failures = iter([True])
+        ok = probe.handlers["screenshot"]
+        probe.handlers["screenshot"] = lambda r: ({"error": "boom"}, []) if next(failures, False) else ok(r)
+        assert driver.screenshot() == b"JPEG-full"
+        assert driver.probe_active and len(processes) == 2
+        assert ["exec-out", "screencap", "-p"] not in runner.calls
+
     def test_probe_failure_mid_run_stops_it_and_falls_back(self) -> None:
         probe = TokenLearningProbe()
-        driver, runner, _ = make_probe_driver(probe)
+        driver, runner, processes = make_probe_driver(probe)
         assert driver.start_probe(sleep=lambda s: None)
         probe.handlers["screenshot"] = lambda r: ({"error": "screenshot failed"}, [])
         assert driver.screenshot() == b"PNG-fallback"
         assert not driver.probe_active
+        assert len(processes) == 3  # original + the bounded restarts, then give up
         # Stopped before the fallback, so uiautomator could get UiAutomation.
         stop_idx = max(i for i, c in enumerate(runner.calls) if c == _FORCE_STOP_PROBE)
         assert runner.calls.index(["exec-out", "screencap", "-p"]) > stop_idx
@@ -447,3 +485,17 @@ class TestTransitionFastPath:
         driver = FastDriver(None)
         capture_transition(driver, lambda: ActionResult(ok=False, message="x"))  # type: ignore[arg-type]
         assert driver.settle_args == {}
+
+
+def test_non_object_header_is_a_probe_error() -> None:
+    host, dev = socket.socketpair()
+    raw = b"[1, 2]"
+
+    def serve() -> None:
+        with dev:
+            dev.recv(4096)
+            dev.sendall(struct.pack(">I", len(raw)) + raw)
+
+    threading.Thread(target=serve, daemon=True).start()
+    with pytest.raises(ProbeError, match="not an object"):
+        ProbeClient(lambda: host, TOKEN).ping()

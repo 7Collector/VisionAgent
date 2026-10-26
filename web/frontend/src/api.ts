@@ -1,4 +1,4 @@
-import type { AppPackage, Credential, Project, RunDetail, RunStatus, RunSummary, Workflow } from "./types";
+import type { AppPackage, Credential, DesignRule, Project, RunDetail, RunStatus, RunSummary, Workflow } from "./types";
 
 export interface StartRunRequest {
   // Required unless project_id resolves to a project with a workflow (that
@@ -31,7 +31,7 @@ export interface ProjectCreateRequest {
 
 export type ProjectUpdateRequest = Partial<
   Pick<ProjectCreateRequest, "name" | "app_package" | "credentials" | "device_serial" | "max_turns">
->;
+> & { design_rules?: DesignRule[]; avoid_labels?: string[] };
 
 export interface WorkflowCreateRequest {
   name: string;
@@ -50,7 +50,7 @@ class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...init,
@@ -176,7 +176,7 @@ export function extractWorkflow(project: Project, workflowId: string | null | un
 
 export { ApiError };
 
-function wsUrl(path: string): string {
+export function wsUrl(path: string): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}${path}`;
 }

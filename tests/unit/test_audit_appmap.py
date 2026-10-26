@@ -188,3 +188,59 @@ class TestAppMapBuilder:
             key="image|@1,1", role="image", bounds=Rect(left=0, top=0, right=100, bottom=200)))
         _link(b, "s001", "s002", step)
         assert b.repro_steps("s002") == ["Launch com.example", "Tap image at (50, 100)"]
+
+
+class TestScrollStability:
+    def test_transient_refresh_indicators_ignored(self) -> None:
+        # A pull-to-refresh header ("Updating...", a progress spinner) appearing
+        # in the app bar must not make the same screen look new.
+        a = list_screen("Inbox", ["Alice", "Bob"])
+        b = UiTree(nodes=[
+            *a.nodes,
+            node(90, "android.widget.TextView", (300, 230, 700, 280), text="Updating…", role="text"),
+            node(91, "android.widget.ImageView", (250, 230, 290, 280), role="image",
+                 resource_id="app:id/refresh_cloud"),
+            node(92, "android.widget.ProgressBar", (500, 600, 580, 680), role="view"),
+        ])
+        assert screen_fingerprint(a, W, H) == screen_fingerprint(b, W, H)
+
+    def test_partially_visible_list_children_ignored(self) -> None:
+        # Scrolled: a different kind of child is half-visible at the list's
+        # bottom edge -- still the same screen.
+        a = list_screen("Inbox", ["Alice", "Bob"])
+        footer = node(95, "android.widget.Button", (0, H - 60, W, H + 100), parent=2, depth=1,
+                      clickable=True, role="button", resource_id="app:id/load_more")
+        b = UiTree(nodes=[*a.nodes, footer])
+        assert screen_fingerprint(a, W, H) == screen_fingerprint(b, W, H)
+
+    def test_alias_lookup(self) -> None:
+        b = _builder_with_screens(2)
+        b.add_alias("s001", "scrolled")
+        b.add_alias("s001", "scrolled")  # idempotent
+        b.add_alias("s001", "fp0")  # its own fingerprint isn't an alias
+        assert b.find_screen("scrolled", DeviceCondition.DEFAULT).id == "s001"  # type: ignore[union-attr]
+        assert b.map.screens[0].alt_fingerprints == ["scrolled"]
+
+
+class TestReproExpansion:
+    def test_fill_and_scroll_before_expand_into_steps(self) -> None:
+        b = _builder_with_screens(3)
+        fill = [
+            StepAction(kind=ActionKind.INPUT, text="***", element=ElementRef(key="text-field|email|email",
+                                                                              label="Email")),
+            StepAction(kind=ActionKind.INPUT, text="***", element=ElementRef(key="text-field|pw|password",
+                                                                              label="Password")),
+        ]
+        login = _tap("Log in").model_copy(update={"fill": fill})
+        _link(b, "s001", "s002", login)
+        _link(b, "s002", "s003", _tap("Archived").model_copy(update={"scroll_before": 2}))
+        assert b.repro_steps("s003") == [
+            "Launch com.example",
+            'Type into "Email"',
+            'Type into "Password"',
+            'Tap "Log in" (button)',
+            'Scroll down until "Archived" is visible',
+            'Tap "Archived" (button)',
+        ]
+        # Paths carry the fill so a replay can re-enter the form.
+        assert [len(s.fill) for s in b.path_to("s003")] == [2, 0]

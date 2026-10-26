@@ -9,16 +9,27 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from visionagent.config import AVAILABLE_MODELS, GeminiSettings, Settings
+from visionagent.core.diagnostics import DeviceCondition
 from visionagent.core.projects import ProjectNotFoundError, ProjectStore, WorkflowNotFoundError
 from visionagent.core.runner import (
     AppLaunchError,
     DeviceDiscoveryError,
     MissingApiKeyError,
+    MissingAppError,
     list_device_serials,
 )
 from visionagent.drivers.android.adb import AdbClient, AdbError
+from visionagent.web.audits import (
+    AuditBusyError,
+    AuditManager,
+    AuditNotFoundError,
+    AuditRequest,
+    list_audit_summaries,
+    read_audit,
+)
 from visionagent.web.runs import (
     CannotCancelRunningRunError,
+    DeviceBusyError,
     MissingGoalError,
     RunManager,
     RunNotFoundError,
@@ -29,6 +40,7 @@ from visionagent.web.schemas import (
     ProjectCreateRequest,
     ProjectUpdateRequest,
     SendMessageRequest,
+    StartAuditRequest,
     StartRunRequest,
     StartRunResponse,
     WorkflowCreateRequest,
@@ -50,6 +62,13 @@ run_manager = RunManager(
     settings, gemini_settings.gemini_api_key or gemini_settings.openai_api_key, project_store=project_store
 )
 video_registry = VideoRegistry(settings.adb_path)
+audit_manager = AuditManager(
+    settings,
+    gemini_settings,
+    project_store=project_store,
+    is_device_busy=lambda serial: any(h.serial == serial and h.status == "running" for h in run_manager.list_live()),
+)
+run_manager.is_device_busy = lambda serial: audit_manager.busy_serial() == serial
 
 
 @app.get("/api/devices")
@@ -101,7 +120,9 @@ def get_project(project_id: str) -> dict:
 
 @app.patch("/api/projects/{project_id}")
 def update_project(project_id: str, req: ProjectUpdateRequest) -> dict:
-    fields = {k: v for k, v in req.model_dump().items() if v is not None}
+    # Validated objects, not model_dump() dicts: ProjectStore.update uses
+    # model_copy(update=...), which doesn't re-validate.
+    fields = {k: getattr(req, k) for k in req.model_fields_set if getattr(req, k) is not None}
     try:
         return project_store.update(project_id, **fields).model_dump()
     except ProjectNotFoundError as e:
@@ -128,7 +149,9 @@ def create_workflow(project_id: str, req: WorkflowCreateRequest) -> dict:
 
 @app.patch("/api/projects/{project_id}/workflows/{workflow_id}")
 def update_workflow(project_id: str, workflow_id: str, req: WorkflowUpdateRequest) -> dict:
-    fields = {k: v for k, v in req.model_dump().items() if v is not None}
+    # Validated objects, not model_dump() dicts: ProjectStore.update uses
+    # model_copy(update=...), which doesn't re-validate.
+    fields = {k: getattr(req, k) for k in req.model_fields_set if getattr(req, k) is not None}
     try:
         return project_store.update_workflow(project_id, workflow_id, **fields).model_dump()
     except (ProjectNotFoundError, WorkflowNotFoundError) as e:
@@ -185,6 +208,8 @@ async def start_run(req: StartRunRequest) -> StartRunResponse:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except AppLaunchError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
+    except DeviceBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return StartRunResponse(
         run_id=handle.run_id, status=handle.status, queue_position=run_manager.queue_position(handle.run_id)
     )
@@ -259,6 +284,74 @@ async def run_events_ws(websocket: WebSocket, run_id: str) -> None:
         handle.bus.unsubscribe(queue)
 
 
+@app.get("/api/conditions")
+def get_conditions() -> list[str]:
+    return [c.value for c in DeviceCondition]
+
+
+@app.get("/api/audits")
+def get_audits(project_id: str | None = None) -> list[dict]:
+    live = audit_manager.live_summary()
+    audits = ([live] if live else []) + list_audit_summaries(settings)
+    if project_id is not None:
+        audits = [a for a in audits if a.get("project_id") == project_id]
+    return audits
+
+
+@app.post("/api/audits", status_code=202)
+async def start_audit(req: StartAuditRequest) -> dict:
+    try:
+        handle = await audit_manager.start(AuditRequest(**req.model_dump()))
+    except AuditBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ProjectNotFoundError as e:
+        raise HTTPException(status_code=404, detail="project not found") from e
+    except (DeviceDiscoveryError, MissingAppError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"audit_id": handle.audit_id, "status": "running"}
+
+
+@app.get("/api/audits/{audit_id}")
+def get_audit(audit_id: str) -> dict:
+    try:
+        return {"status": "finished", **read_audit(settings, audit_id)}
+    except AuditNotFoundError:
+        pass
+    live = audit_manager.live_summary()
+    if live and live["audit_id"] == audit_id:
+        return live
+    raise HTTPException(status_code=404, detail="audit not found")
+
+
+@app.delete("/api/audits/{audit_id}", status_code=204)
+def cancel_audit(audit_id: str) -> None:
+    try:
+        audit_manager.cancel(audit_id)
+    except AuditNotFoundError as e:
+        raise HTTPException(status_code=404, detail="audit not running") from e
+
+
+@app.websocket("/api/audits/{audit_id}/events")
+async def audit_events_ws(websocket: WebSocket, audit_id: str) -> None:
+    await websocket.accept()
+    try:
+        handle = audit_manager.get_live(audit_id)
+    except AuditNotFoundError:
+        await websocket.close(code=4404, reason="audit not found or already finished")
+        return
+    queue = handle.bus.subscribe()
+    try:
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            await websocket.send_json(event.model_dump(mode="json"))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        handle.bus.unsubscribe(queue)
+
+
 @app.websocket("/api/devices/{serial}/live")
 async def live_video_ws(websocket: WebSocket, serial: str) -> None:
     await websocket.accept()
@@ -281,6 +374,8 @@ async def live_video_ws(websocket: WebSocket, serial: str) -> None:
 app.mount(
     "/runs", StaticFiles(directory=settings.runs_dir, check_dir=False), name="runs"
 )
+# Audit evidence (screenshots, bursts, annotated crops) and audit.html.
+app.mount("/audits", StaticFiles(directory=settings.audits_dir, check_dir=False), name="audits")
 
 # Serves the built React app in production. In dev, run `npm run dev` in
 # web/frontend/ instead -- its Vite dev server proxies /api and /ws here.
@@ -296,6 +391,6 @@ if _FRONTEND_DIST.is_dir():
     # the built dist/ this branch serves).
     @app.exception_handler(404)
     async def spa_fallback(request: Request, exc: Exception) -> FileResponse:
-        if request.url.path.startswith("/api") or request.url.path.startswith("/runs"):
+        if request.url.path.startswith("/api") or request.url.path.startswith("/runs") or request.url.path.startswith("/audits"):
             raise exc
         return FileResponse(_FRONTEND_DIST / "index.html")

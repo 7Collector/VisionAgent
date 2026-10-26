@@ -19,6 +19,10 @@ export default defineConfig({
       "/runs": {
         target: "http://127.0.0.1:8000",
       },
+      // Audit evidence images and audit.html, same story as /runs.
+      "/audits": {
+        target: "http://127.0.0.1:8000",
+      },
     },
   },
 });

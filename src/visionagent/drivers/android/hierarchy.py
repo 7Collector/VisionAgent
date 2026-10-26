@@ -186,6 +186,7 @@ def parse_hierarchy(xml: str) -> UiTree:
                     depth=depth,
                     role=_role_for(cls, clickable=clickable, checkable=checkable, scrollable=scrollable, editable=editable),
                     parent_id=parent_id,
+                    package=el.get("package", "") or "",
                     long_clickable=_to_bool(el.get("long-clickable")),
                     focusable=_to_bool(el.get("focusable")),
                     selected=_to_bool(el.get("selected")),

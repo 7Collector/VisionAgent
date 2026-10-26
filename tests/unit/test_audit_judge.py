@@ -66,13 +66,22 @@ class FakeVision:
 
     model = "fake-vision"
 
-    def __init__(self, *, screen: Any = None, animation: Any = None, consistency: Any = None) -> None:
-        self.replies = {"screen": screen, "animation": animation, "consistency": consistency}
+    def __init__(
+        self, *, screen: Any = None, animation: Any = None, consistency: Any = None, verify: Any = None
+    ) -> None:
+        # `verify` is the verification reply: a dict, an Exception, or a
+        # callable(prompt) -> dict; default confirms everything.
+        self.replies = {"screen": screen, "animation": animation, "consistency": consistency, "verify": verify}
         self.calls: list[tuple[str, str, int]] = []
+
+    def kinds(self, kind: str) -> list[tuple[str, str, int]]:
+        return [c for c in self.calls if c[0] == kind]
 
     async def generate_json(self, prompt: str, images: list[bytes], *, system: str = "") -> dict[str, Any]:
         if prompt.startswith("Review this screen"):
             kind = "screen"
+        elif prompt.startswith("Verify this reported"):
+            kind = "verify"
         elif "frames captured" in prompt:
             kind = "animation"
         else:
@@ -81,6 +90,10 @@ class FakeVision:
         reply = self.replies[kind]
         if isinstance(reply, BaseException):
             raise reply
+        if kind == "verify":
+            if callable(reply):
+                return reply(prompt)
+            return reply if reply is not None else {"verdict": "confirmed", "reason": "visible", "confidence": 0.9}
         return reply if reply is not None else {"findings": []}
 
 
@@ -170,10 +183,18 @@ class TestDeterministic:
         judge = _judge(evidence)
         judge.submit_screen(_screen("s001", fp="same"), _tree(), _png())
         judge.submit_screen(_screen("s002", fp="same"), _tree(), _png())
-        # same issue under another condition stays separate
+        # same element under another condition is the same root cause: one
+        # finding, with every place it was seen listed
         judge.submit_screen(_screen("s003", fp="same", condition=DeviceCondition.DARK_MODE), _tree(), _png())
         await judge.finalize()
-        assert [f.occurrences for f in judge.findings] == [2, 1]
+        [f] = judge.findings
+        assert f.occurrences == 3
+        assert [(loc.screen_id, loc.condition) for loc in f.locations] == [
+            ("s001", DeviceCondition.DEFAULT),
+            ("s002", DeviceCondition.DEFAULT),
+            ("s003", DeviceCondition.DARK_MODE),
+        ]
+        assert f.screen_id == "s001" and f.evidence[0] == "annotated/F001.jpg"
 
     async def test_check_failure_is_a_note(self, evidence: EvidenceStore, seams: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
         def boom(*a: Any) -> list[Any]:
@@ -227,7 +248,7 @@ class TestModelReview:
         assert by_title["Wrong colour"].bbox is None
         assert all(f.source == FindingSource.MODEL for f in judge.findings)
         assert by_title["Misaligned"].confidence == 0.9
-        [(_kind, prompt, n_images)] = vision.calls
+        [(_kind, prompt, n_images)] = vision.kinds("screen")
         assert n_images == 1
         assert "DS-1" in prompt and "[1]" in prompt  # model rules + rendered tree
         assert "BASE-TOUCH-01" not in prompt  # measurable rules aren't the model's job
@@ -301,7 +322,7 @@ class TestTransitions:
         assert f.source == FindingSource.ANIMATION
         assert f.transition_index == 0
         assert f.severity == Severity.HIGH
-        [(kind, prompt, n_images)] = vision.calls
+        [(kind, prompt, n_images)] = vision.kinds("animation")
         assert kind == "animation" and n_images == 3
         assert "+250ms" in prompt and "notably slow" in prompt
 
@@ -424,3 +445,88 @@ class TestRealSiblingModules:
         for f in judge.findings:
             if f.bbox is not None:
                 assert (evidence.root / f.evidence[0]).is_file()
+
+
+class TestQualityPasses:
+    """Grouping, verification and impact ranking as wired into finalize()."""
+
+    async def test_verification_drops_rejected_model_findings(self, evidence: EvidenceStore, seams: SimpleNamespace) -> None:
+        vision = FakeVision(
+            screen={"findings": [
+                {"title": "List is missing", "severity": "medium", "element_ids": [2], "confidence": 0.9},
+                {"title": "Gesture bar overlaps content", "severity": "medium", "box_2d": [950, 0, 1000, 1000],
+                 "confidence": 0.9},
+            ]},
+            verify=lambda prompt: (
+                {"verdict": "rejected", "reason": "system navigation bar", "confidence": 0.9}
+                if "Gesture bar" in prompt else {"verdict": "confirmed", "reason": "blank area", "confidence": 0.8}
+            ),
+        )
+        judge = _judge(evidence, vision)
+        judge.submit_screen(_screen("s001"), _tree(), _png())
+        await judge.finalize()
+
+        [f] = judge.findings
+        assert f.title == "List is missing" and f.verified is True and f.verification_note == "blank area"
+        assert [r.title for r in judge.rejected] == ["Gesture bar overlaps content"]
+        assert any("1 of 2" in n and "system navigation bar" in n for n in judge.notes)
+        verify_calls = vision.kinds("verify")
+        assert len(verify_calls) == 2
+        # the screenshot (the outlined copy needs a real annotator, faked out here)
+        assert all(n >= 1 for _, _, n in verify_calls)
+        assert all("reported area is [" in p for _, p, _ in verify_calls)
+
+    async def test_animation_verification_reuses_the_burst(self, evidence: EvidenceStore, seams: SimpleNamespace) -> None:
+        vision = FakeVision(
+            animation={"findings": [{"title": "Settings page never appears", "severity": "medium", "confidence": 0.9}]},
+            verify={"verdict": "rejected", "reason": "a popup menu opened, by design", "confidence": 0.85},
+        )
+        judge = _judge(evidence, vision)
+        judge.submit_transition(_transition(), [_png(), _png((0, 0, 0)), _png()])
+        await judge.finalize()
+        assert judge.findings == []
+        [(_, prompt, n_images)] = vision.kinds("verify")
+        assert n_images == 3 and "+250ms" in prompt and "Settings page never appears" in prompt
+
+    async def test_no_visible_change_skips_animation_review(self, evidence: EvidenceStore, seams: SimpleNamespace) -> None:
+        vision = FakeVision(animation={"findings": [{"title": "Scroll does nothing", "confidence": 0.9}]})
+        judge = _judge(evidence, vision)
+        t = _transition()
+        t.no_visible_change = True
+        judge.submit_transition(t, [_png()] * 3)
+        await judge.finalize()
+        assert judge.findings == [] and vision.kinds("animation") == []
+
+    async def test_no_verification_without_model_passes(self, evidence: EvidenceStore, seams: SimpleNamespace) -> None:
+        vision = FakeVision(screen={"findings": [{"title": "Issue", "severity": "low", "confidence": 0.9}]})
+        judge = _judge(evidence, vision)
+        judge.submit_screen(_screen("s001"), _tree(), _png())
+        await judge.finalize(model_passes=False)
+        [f] = judge.findings
+        assert f.verified is None and vision.kinds("verify") == []
+
+    async def test_grouped_ranked_and_all_occurrences_annotated(self, evidence: EvidenceStore, seams: SimpleNamespace) -> None:
+        # One text style failing on two rows of one screen + a worse one-off.
+        def contrast(key: str, top: int, fg: str, ratio: float) -> FakeViolation:
+            v = FakeViolation("BASE-CONTRAST-01", Severity.MEDIUM, f"Contrast {ratio}", f"{key} {top}",
+                              Rect(left=0, top=top, right=90, bottom=top + 10), key)
+            v.metrics = {"ratio": ratio, "limit": 4.5, "fg": fg, "bg": "#434343", "role": "text"}  # type: ignore[attr-defined]
+            return v
+
+        seams.violations = [
+            contrast("text|app:id/a|A", 10, "#A0A0A0", 3.8),
+            contrast("text|app:id/b|B", 40, "#A1A1A1", 3.7),
+            contrast("text|app:id/c|C", 80, "#5A5A5A", 1.5),
+        ]
+        judge = _judge(evidence)
+        judge.submit_screen(_screen("s001"), _tree(), _png())
+        await judge.finalize()
+
+        assert [f.id for f in judge.findings] == ["F001", "F002"]
+        worst, grouped = judge.findings
+        assert worst.metrics["ratio"] == 1.5 and worst.occurrences == 1
+        assert grouped.occurrences == 2 and grouped.metrics["ratio"] == 3.7  # primary = worst member
+        assert (worst.impact or 0) > (grouped.impact or 0)
+        assert all(f.impact_reason for f in judge.findings)
+        boxes = seams.annotate_calls[-1] if seams.annotate_calls[-1][0][1].startswith("F002") else seams.annotate_calls[0]
+        assert len(boxes) == 2  # both rows outlined on F002's annotated screenshot

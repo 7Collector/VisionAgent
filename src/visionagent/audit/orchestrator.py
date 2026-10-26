@@ -204,6 +204,17 @@ async def run_audit(
         judge.submit_crash(event, screen_id)
         progress(f"{event.kind.value.upper()} detected: {event.headline[:120]}")
 
+    # drain_crashes' first call only records a baseline. Take it now, before
+    # any cold start, so a crash during launch is reported, not swallowed
+    # into the baseline by the explorer's first poll.
+    if diagnostics is not None:
+        try:
+            await asyncio.to_thread(diagnostics.drain_crashes, config.package)
+        except NotImplementedError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning("crash baseline failed: %s", e)
+
     interrupted: BaseException | None = None
     try:
         for condition in config.conditions:
@@ -230,8 +241,16 @@ async def run_audit(
         notes.append("Audit was interrupted before it finished: this is a partial report.")
         judge.cancel_pending()
 
-    progress("Judging: waiting for reviews, learning conventions...")
-    await judge.finalize(model_passes=interrupted is None)
+    # finalize() also groups findings by root cause, verifies model/animation
+    # findings with a second adversarial model call, and ranks by impact.
+    progress("Judging: waiting for reviews, learning conventions, grouping and verifying findings...")
+    try:
+        await judge.finalize(model_passes=interrupted is None)
+    except (asyncio.CancelledError, KeyboardInterrupt) as e:
+        # A (second) interrupt while judging must still leave a report.
+        interrupted = interrupted or e
+        notes.append("Audit was interrupted while judging: findings weren't verified or annotated.")
+        judge.finalize_fast()
 
     report = AuditReport(
         audit_id=audit_id,

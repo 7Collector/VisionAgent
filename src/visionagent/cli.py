@@ -138,9 +138,20 @@ def audit(
     navigator_model: str = typer.Option(
         None, "--navigator-model", help="Model that helps with forms / getting unstuck (default: settings; '' = off)."
     ),
-    max_actions: int = typer.Option(None, help="Max actions per condition."),
-    max_screens: int = typer.Option(None, help="Max new screens per condition."),
-    max_minutes: float = typer.Option(None, help="Max minutes per condition."),
+    max_actions: int = typer.Option(None, help="Max actions per condition (default 300, ~1.5s each)."),
+    max_screens: int = typer.Option(None, help="Max new screens per condition (default 120)."),
+    max_minutes: float = typer.Option(None, help="Max minutes per condition (default 30)."),
+    max_scrolls: int = typer.Option(
+        None,
+        "--max-scrolls",
+        help="Max scrolls per list on one screen to reveal off-screen elements (default 10; 0 = don't scroll).",
+    ),
+    avoid: str = typer.Option(
+        None,
+        "--avoid",
+        help="Comma-separated extra labels/resource-id words nobody may tap (crawler and navigator), "
+        "added to the built-in list and the project's, e.g. 'add city,feedback'.",
+    ),
     allow_state_changes: bool = typer.Option(
         False,
         "--allow-state-changes",
@@ -218,7 +229,7 @@ def audit(
             fg=typer.colors.YELLOW,
         )
     if navigator_vision is None:
-        typer.echo("Navigator model is off: the explorer won't get LLM help with forms.")
+        typer.echo("Navigator model is off: the explorer won't get LLM help with forms or sign-in.")
 
     try:
         prepared = prepare_android_audit(settings, device, app_package, project)
@@ -238,9 +249,13 @@ def audit(
         config_fields["max_screens"] = max_screens
     if max_minutes is not None:
         config_fields["max_duration_s"] = int(max_minutes * 60)
+    if max_scrolls is not None:
+        config_fields["max_scrolls_per_screen"] = max(0, max_scrolls)
     config = AuditConfig(**config_fields)
     if project and project.avoid_labels:
         config.avoid_labels = [*config.avoid_labels, *project.avoid_labels]
+    if avoid:
+        config.avoid_labels = [*config.avoid_labels, *(a.strip() for a in avoid.split(",") if a.strip())]
     credentials = {c.key: c.value for c in project.credentials} if project else None
 
     audit_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]

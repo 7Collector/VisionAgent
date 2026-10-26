@@ -43,6 +43,10 @@ class CannotCancelRunningRunError(RuntimeError):
     pass
 
 
+class DeviceBusyError(RuntimeError):
+    """The device is owned by something outside RunManager (an audit)."""
+
+
 @dataclass
 class RunHandle:
     """One not-yet-finished run, queued or running. Lives in RunManager only
@@ -128,6 +132,11 @@ class RunManager:
     data lives on disk (run.json/report.html, via TraceWriter/render_html) --
     this class only tracks not-yet-finished runs in memory.
     """
+
+    # Overridden by web/app.py so a run can't start on a device an audit holds.
+    @staticmethod
+    def is_device_busy(serial: str) -> bool:
+        return False
 
     def __init__(
         self,
@@ -229,6 +238,9 @@ class RunManager:
                 self._settings.adb_path, device or (project.device_serial if project else None)
             ),
         )
+
+        if self.is_device_busy(serial):
+            raise DeviceBusyError(f"device {serial} is busy with an audit")
 
         run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
         handle = RunHandle(

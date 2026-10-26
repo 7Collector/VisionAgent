@@ -401,3 +401,78 @@ class TestDiagnosticsCommands:
     def test_public_surface_still_has_no_generic_shell_method(self) -> None:
         public_methods = {name for name in dir(AdbClient) if not name.startswith("_")}
         assert not public_methods & {"shell", "run", "execute", "emu", "logcat", "settings"}
+
+
+class TestTextIsShellSafe:
+    """`adb shell` joins argv into one string the device runs via `sh -c`;
+    text() is reachable from the model (input_text tool) and from project
+    credentials, so it must reach the device as exactly one literal word."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "x;am force-stop com.foo",
+            "$(reboot)",
+            "`id`",
+            "a && b || c | d",
+            "p@ss'w\"o<r>d&",
+            "50% off",
+            "line1\nline2",
+            "${IFS}",
+        ],
+    )
+    def test_metacharacters_arrive_as_one_literal_argument(self, value: str) -> None:
+        import shlex
+
+        calls: list[list[str]] = []
+
+        def runner(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+        AdbClient(serial="x", runner=runner).text(value)
+        device_command = " ".join(calls[0][4:])  # what adbd hands to `sh -c`
+        assert shlex.split(device_command) == ["input", "text", value.replace(" ", "%s")]
+
+
+def test_screen_size_prefers_override() -> None:
+    def runner(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            args, 0, stdout=b"Physical size: 1080x2400\nOverride size: 720x1280\n", stderr=b""
+        )
+
+    assert AdbClient(serial="x", runner=runner).screen_size() == (720, 1280)
+
+
+class TestCurrentActivity:
+    FOCUS = "  mCurrentFocus=Window{2ef0afd u0 com.miui.weather2/com.miui.weather2.ActivitySet}\n"
+    RESUMED = "    topResumedActivity=ActivityRecord{96042431 u0 com.miui.bugreport/.ui.FeedbackActivity t1188}\n"
+
+    @staticmethod
+    def _client(outputs: dict[tuple[str, ...], str]) -> tuple[AdbClient, list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def runner(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+            calls.append(args[3:])
+            return subprocess.CompletedProcess(args, 0, stdout=outputs.get(tuple(args[3:]), "").encode(), stderr=b"")
+
+        return AdbClient(serial="x", runner=runner), calls
+
+    def test_reads_focus_from_dumpsys_window(self) -> None:
+        client, calls = self._client({("shell", "dumpsys", "window"): self.FOCUS})
+        assert client.current_activity() == "com.miui.weather2"
+        assert len(calls) == 1
+
+    def test_falls_back_to_resumed_activity(self) -> None:
+        # HyperOS: no mCurrentFocus line at all (or "=null" mid-transition).
+        client, _ = self._client(
+            {
+                ("shell", "dumpsys", "window"): "  mCurrentFocus=null\n",
+                ("shell", "dumpsys", "activity", "activities"): self.RESUMED,
+            }
+        )
+        assert client.current_activity() == "com.miui.bugreport"
+
+    def test_unknown_is_empty(self) -> None:
+        client, _ = self._client({})
+        assert client.current_activity() == ""

@@ -35,6 +35,8 @@ EVIDENCE_MAX_DIM = 900
 THUMB_MAX_DIM = 360
 FRAME_MAX_DIM = 220
 MAX_STRIP_FRAMES = 8
+MAX_LOCATION_ROWS = 12
+MAX_LOCATION_THUMBS = 3
 
 _SEVERITY_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW]
 _SOURCE_LABEL = {
@@ -122,7 +124,36 @@ def _finding_view(f: AuditFinding, images: _Images) -> dict[str, Any]:
         extra = [u for u in (images.uri(p, THUMB_MAX_DIM) for p in f.evidence[1:4]) if u]
         if f.source != FindingSource.CONSISTENCY:
             extra = []  # for screen findings evidence[1] is just the un-annotated screenshot
-    return {"f": f, "main": main, "extra": extra, "strip": strip}
+    # Grouped findings: the other screens it also happens on, as thumbnails
+    # (screenshots are shared, so the image cache keeps this cheap).
+    if f.source != FindingSource.CONSISTENCY and not is_motion:
+        seen = {f.screen_id}
+        for loc in f.locations[1:]:
+            if len(extra) >= MAX_LOCATION_THUMBS:
+                break
+            if loc.screen_id in seen or not loc.evidence:
+                continue
+            seen.add(loc.screen_id)
+            uri = images.uri(loc.evidence, THUMB_MAX_DIM)
+            if uri:
+                extra.append(uri)
+    locations = f.locations if len(f.locations) > 1 else []
+    adjusted = ""
+    if f.base_severity is not None and f.base_severity != f.severity:
+        order = {s: i for i, s in enumerate(_SEVERITY_ORDER)}
+        verb = "raised" if order[f.severity] < order[f.base_severity] else "lowered"
+        adjusted = f"{verb} from {f.base_severity.value}"
+    return {
+        "f": f,
+        "main": main,
+        "extra": extra,
+        "strip": strip,
+        "source_label": _SOURCE_LABEL.get(f.source, f.source.value),
+        "locations": locations[:MAX_LOCATION_ROWS],
+        "more_locations": max(0, len(locations) - MAX_LOCATION_ROWS),
+        "screens_hit": len({loc.screen_id for loc in f.locations if loc.screen_id}),
+        "adjusted": adjusted,
+    }
 
 
 def _transition_view(t: Transition, images: _Images) -> dict[str, Any]:
@@ -144,17 +175,16 @@ def build_context(report: AuditReport, audit_dir: Path) -> dict[str, Any]:
     images = _Images(audit_dir)
     counts = Counter(f.severity for f in report.findings)
 
+    # Within a severity, findings stay in report order -- the judge ranks
+    # them by impact, so the most harmful comes first regardless of source.
     groups = []
     for severity in _SEVERITY_ORDER:
         in_sev = [f for f in report.findings if f.severity == severity]
         if not in_sev:
             continue
-        by_source = []
-        for source, label in _SOURCE_LABEL.items():
-            items = [_finding_view(f, images) for f in in_sev if f.source == source]
-            if items:
-                by_source.append({"label": label, "entries": items})
-        groups.append({"severity": severity.value, "count": len(in_sev), "sources": by_source})
+        groups.append(
+            {"severity": severity.value, "count": len(in_sev), "entries": [_finding_view(f, images) for f in in_sev]}
+        )
 
     transitions_by_index = {t.index: t for t in report.app_map.transitions}
     conditions = []
@@ -277,6 +307,16 @@ _TEMPLATE = _ENV.from_string(r"""<!doctype html>
   .screen ul { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--ink-subtle); }
   ul.notes { color: var(--ink-muted); }
   .muted { color: var(--ink-subtle); }
+  .badge { font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: var(--radius-pill); white-space: nowrap; }
+  .badge-verified { color: var(--success); background: var(--success-tint); }
+  .badge-occ { color: var(--accent-hover); background: var(--accent-tint); }
+  .impact { display: inline-flex; align-items: center; gap: 6px; }
+  .impact-bar { width: 48px; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; display: inline-block; }
+  .impact-bar span { display: block; height: 100%; background: var(--accent); }
+  .why { font-size: 12px; color: var(--ink-subtle); margin: 4px 0 0; }
+  table.locations { margin-top: 8px; font-size: 12px; }
+  table.locations td { padding: 4px 8px; }
+  table.locations a { color: var(--ink-muted); }
 </style>
 </head>
 <body>
@@ -301,25 +341,45 @@ _TEMPLATE = _ENV.from_string(r"""<!doctype html>
   <h2 id="findings">Findings</h2>
   {% for g in groups %}
   <h3><span class="sev sev-{{ g.severity }}">{{ g.severity }}</span> &nbsp;{{ g.count }} finding{{ "s" if g.count != 1 }}</h3>
-  {% for src in g.sources %}
-  <p class="muted mono" style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;margin:12px 0 6px">{{ src.label }}</p>
-  {% for v in src.entries %}{% set f = v.f %}
+  {% for v in g.entries %}{% set f = v.f %}
   <div class="card finding{{ ' noimg' if not v.main }}" id="{{ f.id }}">
     <div>
       <div class="finding-head">
         <span class="finding-id">{{ f.id }}</span>
         <span class="sev sev-{{ f.severity.value }}">{{ f.severity.value }}</span>
         <span class="finding-title">{{ f.title }}</span>
+        {% if f.occurrences > 1 %}<span class="badge badge-occ">{{ f.occurrences }}&times;{% if v.screens_hit > 1 %} on {{ v.screens_hit }} screens{% endif %}</span>{% endif %}
+        {% if f.verified %}<span class="badge badge-verified" title="{{ f.verification_note }}">verified</span>{% endif %}
       </div>
       <div class="tags">
+        <span>{{ v.source_label }}</span>
         {% if f.rule_id %}<span>rule {{ f.rule_id }}</span>{% endif %}
         {% if f.screen_id %}<span>screen {{ f.screen_id }}</span>{% endif %}
         {% if f.transition_index is not none %}<span>transition #{{ f.transition_index }}</span>{% endif %}
         <span>condition {{ f.condition.value }}</span>
         {% if f.occurrences > 1 %}<span>seen {{ f.occurrences }}&times;</span>{% endif %}
         {% if f.confidence is not none %}<span>confidence {{ "%.0f"|format(f.confidence * 100) }}%</span>{% endif %}
+        {% if f.impact is not none %}<span class="impact">impact {{ "%.0f"|format(f.impact * 100) }}<span class="impact-bar"><span style="width:{{ "%.0f"|format(f.impact * 100) }}%"></span></span></span>{% endif %}
+        {% if v.adjusted %}<span>{{ v.adjusted }}</span>{% endif %}
       </div>
       {% if f.detail %}<p class="finding-detail">{{ f.detail }}</p>{% endif %}
+      {% if f.impact_reason %}<p class="why">Why this rank: {{ f.impact_reason }}</p>{% endif %}
+      {% if f.verified and f.verification_note %}<p class="why">Verified: {{ f.verification_note }}</p>{% endif %}
+      {% if v.locations %}
+      <table class="locations">
+        <tr><th>Where</th><th>Condition</th><th>Element</th><th>Measured</th><th>Count</th></tr>
+        {% for loc in v.locations %}
+        <tr>
+          <td class="mono">{% if loc.screen_id %}<a href="#screen-{{ loc.screen_id }}">{{ loc.screen_id }}</a>{% elif loc.transition_index is not none %}transition #{{ loc.transition_index }}{% else %}&mdash;{% endif %}{% if loc.bbox %} <span class="muted">[{{ loc.bbox.left }},{{ loc.bbox.top }}]</span>{% endif %}</td>
+          <td class="mono">{{ loc.condition.value }}</td>
+          <td>{{ loc.label or "" }}</td>
+          <td class="mono">{{ loc.detail or "" }}</td>
+          <td>{{ loc.occurrences }}</td>
+        </tr>
+        {% endfor %}
+        {% if v.more_locations %}<tr><td colspan="5" class="muted">+{{ v.more_locations }} more</td></tr>{% endif %}
+      </table>
+      {% endif %}
       {% if f.repro_steps %}
       <ol class="repro">{% for step in f.repro_steps %}<li>{{ step }}</li>{% endfor %}</ol>
       {% endif %}
@@ -332,7 +392,6 @@ _TEMPLATE = _ENV.from_string(r"""<!doctype html>
     </div>
     {% endif %}
   </div>
-  {% endfor %}
   {% endfor %}
   {% else %}
   <p class="muted">No findings.</p>

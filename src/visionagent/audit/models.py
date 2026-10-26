@@ -79,7 +79,17 @@ class StepAction(BaseModel):
     kind: ActionKind
     element: ElementRef | None = None
     text: str = ""  # INPUT only; credential values are redacted before persisting
-    direction: str = ""  # SCROLL only
+    # SCROLL only. The *content* direction, as a person would say it: "down"
+    # = reveal what's further down the list (the finger swipes up).
+    direction: str = ""
+    # The element only became visible after scrolling the screen's list this
+    # many times (forward) -- a repro hint ("Scroll down until X is
+    # visible"); replay seeks the element by key rather than counting.
+    scroll_before: int = 0
+    # INPUT steps on the same screen that preceded this action in the same
+    # visit (a sign-in form's fields before "Log in"), so a recorded path
+    # can re-fill the form. Their text is redacted like any INPUT's.
+    fill: list[StepAction] = Field(default_factory=list)
 
 
 class Screen(BaseModel):
@@ -95,6 +105,15 @@ class Screen(BaseModel):
     condition: DeviceCondition = DeviceCondition.DEFAULT
     # The observed UiTree at first visit, so checks can run offline/after the fact.
     tree: dict[str, Any] = Field(default_factory=dict)  # UiTree.model_dump()
+    # Fingerprints of the same screen scrolled to a different position (a
+    # scroll never navigates), so revisiting it mid-list isn't a new screen.
+    alt_fingerprints: list[str] = Field(default_factory=list)
+    # A sign-in form (password/OTP/email field + submit) was detected here.
+    login_form: bool = False
+    # How many forward scrolls the explorer did on this screen's lists, and
+    # whether it reached the end of the main list.
+    scrolls: int = 0
+    scroll_end_reached: bool = False
 
 
 class Transition(BaseModel):
@@ -107,6 +126,10 @@ class Transition(BaseModel):
     settle_ms: int = 0  # how long until the screen stopped changing
     frame_stats: FrameStats | None = None
     condition: DeviceCondition = DeviceCondition.DEFAULT
+    # The action produced no meaningful visible change (e.g. a scroll at the
+    # end of a list: at most an overscroll glow/stretch). The burst is not
+    # an animation -- animation review should skip it.
+    no_visible_change: bool = False
 
 
 class AppMap(BaseModel):
@@ -129,6 +152,21 @@ class FindingSource(str, Enum):
     CRASH = "crash"
 
 
+class FindingLocation(BaseModel):
+    """One place a (grouped) finding occurs. A finding's `locations` list
+    always starts with its primary (worst) occurrence, whose evidence is also
+    the finding's own `evidence`/`bbox`/`screen_id`."""
+
+    screen_id: str | None = None
+    transition_index: int | None = None
+    bbox: Rect | None = None  # UI-tree coordinates, like AuditFinding.bbox
+    evidence: str = ""  # relative path of this occurrence's screenshot (or first frame)
+    condition: DeviceCondition = DeviceCondition.DEFAULT
+    label: str = ""  # element label/text when known, e.g. "Units"
+    detail: str = ""  # per-occurrence measurement, e.g. "3.82:1" or "22×24dp"
+    occurrences: int = 1  # repeat visits / identical elements collapsed into this location
+
+
 class AuditFinding(BaseModel):
     id: str  # "F001", ... assigned when added to the report
     source: FindingSource
@@ -147,6 +185,23 @@ class AuditFinding(BaseModel):
     # conditions collapses into one finding with `occurrences` counted.
     dedupe_key: str = ""
     occurrences: int = 1
+    # -- root-cause grouping (audit/grouping.py) --
+    # Same problem in many places (same rule + same element, or the same
+    # text/background colour pair) becomes ONE finding: `occurrences` is the
+    # total count, `locations` lists every place (primary first).
+    group_key: str = ""
+    locations: list[FindingLocation] = Field(default_factory=list)
+    element_key: str = ""  # "role|resource-id|label" of the primary element, when known
+    # Structured measurements from the check (contrast: ratio/limit/fg/bg/
+    # large/role; touch target: w_dp/h_dp/min_dp/role) used for grouping/impact.
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    # -- adversarial verification (audit/verify.py), MODEL/ANIMATION only --
+    verified: bool | None = None  # True = second look confirmed; None = not verified
+    verification_note: str = ""  # the verifier's short reason
+    # -- impact ranking (audit/impact.py) --
+    impact: float | None = None  # 0..1, higher = more user-visible harm; findings sorted by it
+    impact_reason: str = ""  # short, human-readable explanation of the score
+    base_severity: Severity | None = None  # severity before impact adjustment (None = unchanged)
 
 
 class LearnedRule(BaseModel):
@@ -191,9 +246,14 @@ class ConditionResult(BaseModel):
 class AuditConfig(BaseModel):
     package: str
     conditions: list[DeviceCondition] = Field(default_factory=lambda: [DeviceCondition.DEFAULT])
-    max_actions: int = 150  # per condition
-    max_screens: int = 60  # per condition
-    max_duration_s: int = 1800  # per condition
+    # Budgets per condition. An action costs ~1.5s with the on-device probe,
+    # so 300 actions is ~8 minutes of crawling.
+    max_actions: int = 300
+    max_screens: int = 120
+    max_duration_s: int = 1800
+    # Forward scrolls per scrollable container on one screen (end-of-list
+    # detection usually stops much sooner). 0 = never scroll to explore.
+    max_scrolls_per_screen: int = 10
     judge_model: str | None = None  # None => no model review (deterministic + learned only)
     navigator_model: str | None = None  # None => no LLM help with forms / getting unstuck
     judge_concurrency: int = 2
@@ -202,16 +262,23 @@ class AuditConfig(BaseModel):
     # or outward-facing actions. Extended per project.
     avoid_labels: list[str] = Field(
         default_factory=lambda: [
-            "log out", "logout", "sign out", "signout", "delete", "remove", "uninstall",
-            "pay", "purchase", "buy", "place order", "subscribe", "block", "deactivate",
-            "reset",
+            "log out", "logout", "log off", "sign out", "signout", "sign off", "switch account",
+            "delete", "remove", "uninstall",
+            "pay", "purchase", "buy", "place order", "subscribe", "unsubscribe", "block", "deactivate",
+            "reset", "revoke", "withdraw", "erase", "clear data", "clear cache", "clear history",
+            "clear all",
         ]
     )
     # Labels the blind crawler skips but the navigator may tap while it is
     # deliberately completing a form -- "Send OTP" / "Submit" on a sign-in
     # screen must work, but the crawler shouldn't fire every Send it sees.
     crawl_avoid_labels: list[str] = Field(
-        default_factory=lambda: ["send", "submit", "report", "call", "checkout", "share", "invite"]
+        default_factory=lambda: [
+            "send", "submit", "report", "call", "checkout", "share", "invite",
+            # Third-party sign-in would use whatever account is on the device.
+            "sign in with", "log in with", "login with", "sign up with", "continue with google",
+            "continue with facebook", "continue with apple",
+        ]
     )
     # Off by default: the crawler skips anything with on/off or selected
     # state -- switches, checkboxes, radio/picker options, and rows that

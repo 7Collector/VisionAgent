@@ -33,7 +33,8 @@ import logging
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from PIL import Image, ImageChops
 
@@ -63,6 +64,10 @@ class Violation:
     detail: str
     bbox: Rect | None
     element_key: str  # f"{role}|{resource_id}|{label[:40]}"
+    # Structured measurements for grouping/impact ranking (audit/grouping.py,
+    # audit/impact.py). Always carries "check" (the CheckKind value) and
+    # "role" when the violation is about one element; see each checker.
+    metrics: dict[str, Any] = field(default_factory=dict)
 
 
 BUILTIN_RULES: list[DesignRule] = [
@@ -523,6 +528,12 @@ def _check_min_touch_target(ctx: CheckContext, rule: DesignRule, idx: TreeIndex)
                 ),
                 bbox=n.bounds,
                 element_key=element_key(n),
+                metrics={
+                    "role": n.role,
+                    "w_dp": round(w_dp, 1),
+                    "h_dp": round(h_dp, 1),
+                    "min_dp": min_dp,
+                },
             )
         )
     return out
@@ -605,6 +616,14 @@ def _check_text_contrast(ctx: CheckContext, rule: DesignRule, idx: TreeIndex) ->
                 ),
                 bbox=n.bounds,
                 element_key=element_key(n),
+                metrics={
+                    "role": n.role,
+                    "ratio": round(ratio, 2),
+                    "limit": limit,
+                    "fg": to_hex(fg.color),
+                    "bg": to_hex(bg),
+                    "large": large,
+                },
             )
         )
     return out
@@ -1068,9 +1087,16 @@ def run_checks(ctx: CheckContext, rules: list[DesignRule]) -> list[Violation]:
         if checker is None:
             continue
         try:
-            out.extend(checker(ctx, rule, idx))
+            found = checker(ctx, rule, idx)
         except Exception as exc:  # noqa: BLE001 -- isolate a bad rule
             log.warning("skipping rule %s (%s): %s", rule.id, rule.check.value, exc)
+            continue
+        for v in found:
+            v.metrics.setdefault("check", rule.check.value)
+            role = v.element_key.split("|", 1)[0] if "|" in v.element_key else ""
+            if role and "+" not in v.element_key:
+                v.metrics.setdefault("role", role)
+        out.extend(found)
     return out
 
 
@@ -1113,4 +1139,11 @@ def check_jank(stats: FrameStats, rule: DesignRule) -> Violation | None:
         detail="During this transition " + "; ".join(problems) + ".",
         bbox=None,
         element_key="jank||",
+        metrics={
+            "check": CheckKind.JANK.value,
+            "jank_ratio": round(ratio, 4),
+            "max_jank_ratio": max_ratio,
+            "p90_ms": stats.p90_ms,
+            "max_p90_ms": max_p90,
+        },
     )
