@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Callable
+from enum import Enum
 
 # argv-based subprocess calls only. No shell=True, no string-interpolated commands,
 # anywhere in this file. This is the only place that talks to `adb`; every public
@@ -16,6 +17,11 @@ Runner = Callable[[list[str]], "subprocess.CompletedProcess[bytes]"]
 
 class AdbError(RuntimeError):
     pass
+
+
+class HierarchyNotIdle(AdbError):
+    """`uiautomator dump` gave up waiting for the UI to go idle (~10s) --
+    happens on screens with a never-ending animation."""
 
 
 class InvalidPackageName(AdbError):
@@ -83,19 +89,38 @@ class AdbClient:
         return int(match.group(1)), int(match.group(2))
 
     def screencap(self) -> bytes:
+        """Raw PNG bytes of the current screen (`screencap -p`)."""
         return self._run("exec-out", "screencap", "-p")
 
     def dump_hierarchy(self) -> str:
-        # Combine dump + cat into one exec-out call via shell pipeline.
-        # The sh -c argument is a hardcoded literal (no user input), safe per
-        # the no-shell-injection constraint. Stderr redirect ensures only XML
-        # reaches stdout.
+        """Raw `uiautomator dump` XML. Raises HierarchyNotIdle when the screen
+        never went idle (continuously animating UIs) -- see
+        AndroidDriver.ui_tree for the recovery.
+
+        One exec-out round trip via a hardcoded `sh -c` literal (no caller
+        input reaches it). The old file is removed first so a failed dump can
+        never return a stale hierarchy. exec-out merges stderr into stdout
+        and doesn't carry a reliable exit code (uiautomator exits 0 even on
+        failure anyway), so the output is treated as one stream: everything
+        from the XML declaration on is the hierarchy; no XML means failure,
+        and the text before it says why.
+        """
         raw = self._run(
             "exec-out",
             "sh", "-c",
-            "uiautomator dump /sdcard/visionagent_dump.xml >/dev/null 2>&1 && cat /sdcard/visionagent_dump.xml"
-        )
-        return raw.decode("utf-8", errors="replace")
+            "rm -f /sdcard/visionagent_dump.xml; "
+            "uiautomator dump /sdcard/visionagent_dump.xml 2>&1; "
+            "cat /sdcard/visionagent_dump.xml 2>&1",
+        ).decode("utf-8", errors="replace")
+        start = raw.find("<?xml")
+        if start == -1:
+            start = raw.find("<hierarchy")
+        if start == -1:
+            message = " ".join(raw.split())[:300]
+            if "idle state" in raw:
+                raise HierarchyNotIdle(f"uiautomator dump: {message}")
+            raise AdbError(f"uiautomator dump returned no hierarchy: {message}")
+        return raw[start:]
 
     def current_activity(self) -> str:
         out = self._run(
@@ -229,3 +254,207 @@ class AdbClient:
     def force_stop(self, package: str) -> None:
         self._validate_package(package)
         self._run("shell", "am", "force-stop", package)
+
+    # -- diagnostics (audit) --------------------------------------------------
+    #
+    # Same rules as everything above: one named adb invocation per method,
+    # every variable argument validated against a regex or a closed set
+    # before it reaches argv. Read-only diagnostics that take a package
+    # regex/allowlist-check it but skip the installed check (it would cost a
+    # `pm list packages` round trip on every poll, and the command fails
+    # harmlessly for an unknown package anyway).
+
+    def _shell_text(self, *args: str) -> str:
+        return self._run("shell", *args).decode("utf-8", errors="replace")
+
+    def display_density(self) -> int:
+        """Effective display density: the override if one is set, else the
+        physical density (`wm density` prints both lines when overridden)."""
+        out = self._shell_text("wm", "density")
+        override = re.search(r"Override density:\s*(\d+)", out)
+        physical = re.search(r"Physical density:\s*(\d+)", out)
+        match = override or physical
+        if not match:
+            raise AdbError(f"could not parse `wm density` output: {out!r}")
+        return int(match.group(1))
+
+    def resolve_launcher_activity(self, package: str) -> str:
+        """The package's launcher component, e.g. "com.x/.MainActivity".
+        The returned string is validated against a strict component regex
+        (and must belong to `package`) before anyone can pass it on."""
+        self._validate_package(package, must_be_installed=False)
+        out = self._shell_text(
+            "cmd", "package", "resolve-activity", "--brief", "-c", "android.intent.category.LAUNCHER", package
+        )
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        component = lines[-1] if lines else ""
+        if not is_valid_component(component) or component.split("/", 1)[0] != package:
+            raise AdbError(f"no launcher activity resolved for {package!r}: {out.strip()!r}")
+        return component
+
+    def start_activity_wait(self, component: str) -> str:
+        """`am start -W` on a launcher component; returns am's raw report
+        (TotalTime/WaitTime lines) for the caller to parse."""
+        if not is_valid_component(component):
+            raise AdbError(f"invalid component: {component!r}")
+        self._validate_package(component.split("/", 1)[0], must_be_installed=False)
+        return self._shell_text(
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-n",
+            component,
+        )
+
+    def reset_gfxinfo(self, package: str) -> None:
+        self._validate_package(package, must_be_installed=False)
+        self._run("shell", "dumpsys", "gfxinfo", package, "reset")
+
+    def gfxinfo(self, package: str) -> str:
+        self._validate_package(package, must_be_installed=False)
+        return self._shell_text("dumpsys", "gfxinfo", package)
+
+    def meminfo(self, package: str) -> str:
+        self._validate_package(package, must_be_installed=False)
+        return self._shell_text("dumpsys", "meminfo", package)
+
+    def logcat_crash_buffer(self) -> str:
+        """Dumps (never clears) the last 2000 lines of the crash buffer."""
+        return self._shell_text("logcat", "-d", "-b", "crash", "-v", "epoch", "-t", str(_LOGCAT_TAIL))
+
+    def logcat_anr_lines(self) -> str:
+        """Dumps (never clears) ActivityManager error lines -- where
+        "ANR in <process>" is reported -- from the main+system buffers."""
+        return self._shell_text(
+            "logcat", "-d", "-b", "main,system", "-v", "epoch", "-t", str(_LOGCAT_TAIL), "-s", "ActivityManager:E"
+        )
+
+    def night_mode(self) -> str:
+        """Current `cmd uimode night` value ("yes"/"no"/"auto"/"custom")."""
+        out = self._shell_text("cmd", "uimode", "night")
+        match = re.search(r"Night mode:\s*(\w+)", out)
+        if not match:
+            raise AdbError(f"could not parse `cmd uimode night` output: {out!r}")
+        return match.group(1).lower()
+
+    def set_night_mode(self, mode: str) -> None:
+        if mode not in _NIGHT_MODES:
+            raise AdbError(f"invalid night mode: {mode!r}")
+        self._run("shell", "cmd", "uimode", "night", mode)
+
+    def get_setting(self, setting: DeviceSetting) -> str:
+        """Raw `settings get` value -- "null" when the key has never been set."""
+        namespace, key = _SETTING_KEYS[DeviceSetting(setting)]
+        return self._shell_text("settings", "get", namespace, key).strip()
+
+    def put_setting(self, setting: DeviceSetting, value: str) -> None:
+        namespace, key = _SETTING_KEYS[DeviceSetting(setting)]
+        if not _NUMERIC_SETTING_RE.match(value):
+            raise AdbError(f"invalid setting value: {value!r}")
+        self._run("shell", "settings", "put", namespace, key, value)
+
+    def set_display_size(self, width: int, height: int) -> None:
+        width, height = int(width), int(height)
+        if not (_MIN_DISPLAY_PX <= width <= _MAX_DISPLAY_PX and _MIN_DISPLAY_PX <= height <= _MAX_DISPLAY_PX):
+            raise AdbError(f"display size out of range: {width}x{height}")
+        self._run("shell", "wm", "size", f"{width}x{height}")
+
+    def reset_display_size(self) -> None:
+        self._run("shell", "wm", "size", "reset")
+
+    def set_display_density(self, dpi: int) -> None:
+        dpi = int(dpi)
+        if not _MIN_DPI <= dpi <= _MAX_DPI:
+            raise AdbError(f"density out of range: {dpi}")
+        self._run("shell", "wm", "density", str(dpi))
+
+    def reset_display_density(self) -> None:
+        self._run("shell", "wm", "density", "reset")
+
+    def set_app_locales(self, package: str, locale: str | None) -> None:
+        """Per-app locale (Android 13+). `locale=None` clears the per-app
+        override: `set-app-locales <pkg>` with no `--locales` sets the empty
+        locale list, i.e. "follow the system locale"."""
+        self._validate_package(package, must_be_installed=False)
+        if locale is None:
+            self._run("shell", "cmd", "locale", "set-app-locales", package)
+            return
+        if not _LOCALE_RE.match(locale):
+            raise AdbError(f"invalid locale tag: {locale!r}")
+        self._run("shell", "cmd", "locale", "set-app-locales", package, "--locales", locale)
+
+    def is_emulator(self) -> bool:
+        return self.serial.startswith("emulator-")
+
+    def _emu(self, *args: str) -> None:
+        if not self.is_emulator():
+            raise AdbError(f"emulator console commands need an emulator serial, got {self.serial!r}")
+        out = self._run("emu", *args).decode("utf-8", errors="replace")
+        # The emulator console answers "KO: <reason>" (exit status 0) on error.
+        if any(line.strip().startswith("KO") for line in out.splitlines()):
+            raise AdbError(f"adb emu {' '.join(args)} failed: {out.strip()}")
+
+    def emu_network_speed(self, profile: str) -> None:
+        if profile not in _EMU_NETWORK_SPEEDS:
+            raise AdbError(f"invalid network speed profile: {profile!r}")
+        self._emu("network", "speed", profile)
+
+    def emu_network_delay(self, profile: str) -> None:
+        if profile not in _EMU_NETWORK_DELAYS:
+            raise AdbError(f"invalid network delay profile: {profile!r}")
+        self._emu("network", "delay", profile)
+
+    def send_trim_memory(self, package: str, level: str) -> None:
+        self._validate_package(package, must_be_installed=False)
+        if level not in _TRIM_LEVELS:
+            raise AdbError(f"invalid trim-memory level: {level!r}")
+        self._run("shell", "am", "send-trim-memory", package, level)
+
+
+# -- diagnostics validation tables --------------------------------------------
+
+# "pkg/.Activity" or "pkg/fully.qualified.Activity". Deliberately no `$`
+# (inner classes): adb joins shell argv into one device-side shell string,
+# where `$` would expand.
+_COMPONENT_RE = re.compile(
+    r"^[a-zA-Z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+/\.?[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$"
+)
+
+
+def is_valid_component(component: str) -> bool:
+    if not _COMPONENT_RE.match(component) or len(component) > 512:
+        return False
+    return is_valid_package_name(component.split("/", 1)[0])
+
+
+class DeviceSetting(str, Enum):
+    """The closed set of `settings` keys this client may read or write."""
+
+    FONT_SCALE = "font_scale"
+    FORCE_RTL = "force_rtl"
+    ALWAYS_FINISH_ACTIVITIES = "always_finish_activities"
+    ANIMATOR_DURATION_SCALE = "animator_duration_scale"
+
+
+_SETTING_KEYS: dict[DeviceSetting, tuple[str, str]] = {
+    DeviceSetting.FONT_SCALE: ("system", "font_scale"),
+    DeviceSetting.FORCE_RTL: ("global", "debug.force_rtl"),
+    DeviceSetting.ALWAYS_FINISH_ACTIVITIES: ("global", "always_finish_activities"),
+    DeviceSetting.ANIMATOR_DURATION_SCALE: ("global", "animator_duration_scale"),
+}
+
+_NUMERIC_SETTING_RE = re.compile(r"^\d{1,4}(\.\d{1,4})?$")
+_LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")
+_NIGHT_MODES = frozenset({"yes", "no", "auto", "custom"})
+_EMU_NETWORK_SPEEDS = frozenset({"gsm", "hscsd", "gprs", "edge", "umts", "hsdpa", "lte", "evdo", "full"})
+_EMU_NETWORK_DELAYS = frozenset({"gsm", "gprs", "edge", "umts", "none"})
+_TRIM_LEVELS = frozenset(
+    {"HIDDEN", "RUNNING_MODERATE", "BACKGROUND", "RUNNING_LOW", "MODERATE", "RUNNING_CRITICAL", "COMPLETE"}
+)
+_MIN_DISPLAY_PX, _MAX_DISPLAY_PX = 240, 8192
+_MIN_DPI, _MAX_DPI = 72, 1000
+_LOGCAT_TAIL = 2000

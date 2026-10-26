@@ -237,3 +237,167 @@ class TestPackagesForAppPicker:
             ),
         )
         assert client.resolve_label("com.acme.shop") == "Acme Shop"
+
+
+class TestDiagnosticsCommands:
+    """Exact argv + validate-first behaviour for the audit-facing methods."""
+
+    def _last(self, runner: FakeRunner) -> list[str]:
+        return runner.calls[-1][3:]  # strip [adb_path, "-s", serial]
+
+    def test_display_density_argv(self, client: AdbClient, runner: FakeRunner) -> None:
+        with pytest.raises(AdbError):  # FakeRunner returns empty output -> unparseable
+            client.display_density()
+        assert self._last(runner) == ["shell", "wm", "density"]
+
+    def test_gfxinfo_and_reset_argv(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.reset_gfxinfo("com.example.app")
+        assert self._last(runner) == ["shell", "dumpsys", "gfxinfo", "com.example.app", "reset"]
+        client.gfxinfo("com.example.app")
+        assert self._last(runner) == ["shell", "dumpsys", "gfxinfo", "com.example.app"]
+
+    def test_read_only_diagnostics_skip_installed_check(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.meminfo("com.notinstalled.app")
+        assert runner.calls == [
+            ["adb", "-s", "emulator-5554", "shell", "dumpsys", "meminfo", "com.notinstalled.app"]
+        ]
+
+    def test_logcat_reads_never_clear(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.logcat_crash_buffer()
+        assert self._last(runner) == ["shell", "logcat", "-d", "-b", "crash", "-v", "epoch", "-t", "2000"]
+        client.logcat_anr_lines()
+        assert self._last(runner) == [
+            "shell", "logcat", "-d", "-b", "main,system", "-v", "epoch", "-t", "2000", "-s", "ActivityManager:E",
+        ]
+        assert not any("-c" in call for call in runner.calls)
+
+    @pytest.mark.parametrize(
+        "method",
+        ["reset_gfxinfo", "gfxinfo", "meminfo", "resolve_launcher_activity"],
+    )
+    def test_diagnostics_reject_invalid_package_before_subprocess(
+        self, client: AdbClient, runner: FakeRunner, method: str
+    ) -> None:
+        with pytest.raises(InvalidPackageName):
+            getattr(client, method)("com.x; reboot")
+        assert runner.calls == []
+
+    def test_diagnostics_respect_allowlist(self, runner: FakeRunner) -> None:
+        client = AdbClient(serial="s", runner=runner, allowed_packages=["com.example.app"])
+        with pytest.raises(PackageNotAllowed):
+            client.meminfo("com.android.settings")
+        assert runner.calls == []
+
+    def test_start_activity_wait_argv(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.start_activity_wait("com.example.app/.MainActivity")
+        assert self._last(runner) == [
+            "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER", "-n", "com.example.app/.MainActivity",
+        ]
+
+    @pytest.mark.parametrize(
+        "component",
+        [
+            "com.example.app/.Main;reboot",
+            "com.example.app/.Main$Inner",
+            "com.example.app/../x",
+            "com.example.app",
+            "com.example.app/",
+            "com.example.app/.Main Activity",
+            "/.Main",
+        ],
+    )
+    def test_start_activity_wait_rejects_bad_components(
+        self, client: AdbClient, runner: FakeRunner, component: str
+    ) -> None:
+        with pytest.raises(AdbError):
+            client.start_activity_wait(component)
+        assert runner.calls == []
+
+    def test_night_mode_set_only_accepts_closed_set(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.set_night_mode("yes")
+        assert self._last(runner) == ["shell", "cmd", "uimode", "night", "yes"]
+        with pytest.raises(AdbError):
+            client.set_night_mode("yes; reboot")
+        assert len(runner.calls) == 1
+
+    def test_settings_argv_maps_enum_to_namespace_and_key(self, client: AdbClient, runner: FakeRunner) -> None:
+        from visionagent.drivers.android.adb import DeviceSetting
+
+        client.put_setting(DeviceSetting.FONT_SCALE, "1.3")
+        assert self._last(runner) == ["shell", "settings", "put", "system", "font_scale", "1.3"]
+        client.put_setting(DeviceSetting.FORCE_RTL, "1")
+        assert self._last(runner) == ["shell", "settings", "put", "global", "debug.force_rtl", "1"]
+        client.get_setting(DeviceSetting.ALWAYS_FINISH_ACTIVITIES)
+        assert self._last(runner) == ["shell", "settings", "get", "global", "always_finish_activities"]
+
+    def test_settings_reject_unknown_key_and_non_numeric_value(self, client: AdbClient, runner: FakeRunner) -> None:
+        from visionagent.drivers.android.adb import DeviceSetting
+
+        with pytest.raises(ValueError):
+            client.get_setting("adb_enabled")  # type: ignore[arg-type]
+        with pytest.raises(AdbError):
+            client.put_setting(DeviceSetting.FONT_SCALE, "1; reboot")
+        assert runner.calls == []
+
+    def test_display_size_and_density_bounds(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.set_display_size(720, 1280)
+        assert self._last(runner) == ["shell", "wm", "size", "720x1280"]
+        client.set_display_density(320)
+        assert self._last(runner) == ["shell", "wm", "density", "320"]
+        client.reset_display_size()
+        assert self._last(runner) == ["shell", "wm", "size", "reset"]
+        client.reset_display_density()
+        assert self._last(runner) == ["shell", "wm", "density", "reset"]
+        calls = len(runner.calls)
+        with pytest.raises(AdbError):
+            client.set_display_size(10, 99999)
+        with pytest.raises(AdbError):
+            client.set_display_density(5)
+        assert len(runner.calls) == calls
+
+    def test_app_locales_argv_and_validation(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.set_app_locales("com.example.app", "de-DE")
+        assert self._last(runner) == [
+            "shell", "cmd", "locale", "set-app-locales", "com.example.app", "--locales", "de-DE",
+        ]
+        client.set_app_locales("com.example.app", None)
+        assert self._last(runner) == ["shell", "cmd", "locale", "set-app-locales", "com.example.app"]
+        calls = len(runner.calls)
+        with pytest.raises(AdbError):
+            client.set_app_locales("com.example.app", "de;reboot")
+        with pytest.raises(InvalidPackageName):
+            client.set_app_locales("com.x|cat", "de-DE")
+        assert len(runner.calls) == calls
+
+    def test_emu_network_argv_on_emulator(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.emu_network_speed("gsm")
+        assert self._last(runner) == ["emu", "network", "speed", "gsm"]
+        client.emu_network_delay("gprs")
+        assert self._last(runner) == ["emu", "network", "delay", "gprs"]
+        with pytest.raises(AdbError):
+            client.emu_network_speed("fast; kill")
+
+    def test_emu_refused_for_physical_serial(self, runner: FakeRunner) -> None:
+        client = AdbClient(serial="R58M12345", runner=runner)
+        with pytest.raises(AdbError):
+            client.emu_network_speed("gsm")
+        assert runner.calls == []
+
+    def test_emu_ko_reply_raises(self) -> None:
+        def ko(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(args, 0, stdout=b"KO: bad speed\r\n", stderr=b"")
+
+        with pytest.raises(AdbError, match="KO"):
+            AdbClient(serial="emulator-5554", runner=ko).emu_network_speed("gsm")
+
+    def test_send_trim_memory_argv_and_level_validation(self, client: AdbClient, runner: FakeRunner) -> None:
+        client.send_trim_memory("com.example.app", "RUNNING_CRITICAL")
+        assert self._last(runner) == ["shell", "am", "send-trim-memory", "com.example.app", "RUNNING_CRITICAL"]
+        with pytest.raises(AdbError):
+            client.send_trim_memory("com.example.app", "80")
+        assert len(runner.calls) == 1
+
+    def test_public_surface_still_has_no_generic_shell_method(self) -> None:
+        public_methods = {name for name in dir(AdbClient) if not name.startswith("_")}
+        assert not public_methods & {"shell", "run", "execute", "emu", "logcat", "settings"}

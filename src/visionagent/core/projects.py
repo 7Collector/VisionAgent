@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from visionagent.audit.models import DesignRule
 from visionagent.core.models import Finding, Verdict
 
 # A Project is a standing testing effort against one app: shared app package,
@@ -77,6 +78,11 @@ class Project(BaseModel):
     created_at: float
     updated_at: float
     workflows: list[Workflow] = []
+    # Audit configuration (`visionagent audit --project`): team design rules,
+    # merged over the built-in rules by id, and extra labels the explorer must
+    # never tap on top of AuditConfig's defaults.
+    design_rules: list[DesignRule] = []
+    avoid_labels: list[str] = []
 
 
 # How many past sessions' RunRecords are kept per workflow -- and therefore

@@ -4,12 +4,22 @@ How VisionAgent is put together, and why.
 
 ## What this is
 
-VisionAgent is an autonomous UI-testing agent for native apps. It drives a
-real device through the Gemini API (`gemini-3.6-flash`, a standard
-`generateContent`/chat model): each turn the model receives a screenshot plus
-a compacted UI hierarchy and acts through tool calls (tap,
-type, scroll, launch/stop an app, ...), until it calls `finish` with a
-pass/fail/inconclusive verdict for a free-form natural-language goal.
+VisionAgent is an autonomous QA agent and design reviewer for native apps,
+aimed at enterprise teams. It has two modes:
+
+- **Audit** (`visionagent audit`, `src/visionagent/audit/`) -- the primary
+  product direction. No goal: a fast deterministic crawler maps every screen
+  and transition of an app (with screenshots, frame bursts and repro steps),
+  while a judge turns that evidence into findings -- deterministic
+  design-rule checks, conventions learned from the app itself, vision-model
+  review of screens/animations/cross-screen consistency, plus jank, cold
+  start, memory and crash/ANR signals -- across a matrix of device
+  conditions (dark mode, font scale, screen size, RTL, locales, slow
+  network, low memory). See "Audit pipeline" below.
+- **Goal-driven run** (`visionagent run "<goal>"`) -- the original loop: each
+  turn the model (default `gpt-6-luna`; Gemini/Live transports too) receives a
+  screenshot plus a compacted UI hierarchy and acts through tool calls until
+  it calls `finish` with a pass/fail/inconclusive verdict.
 
 A run can be a one-off (a bare goal, no project) or scoped to a persistent
 **Project** (`core/projects.py`): a long-term goal + app + standing
@@ -32,7 +42,9 @@ uv sync                          # install/sync dependencies
 cp .env.example .env             # then set GEMINI_API_KEY
 
 uv run visionagent devices                                     # list attached adb devices/emulators
-uv run visionagent run "<goal>" [--device SERIAL] [--app PKG]  # run a test
+uv run visionagent run "<goal>" [--device SERIAL] [--app PKG]  # goal-driven run
+uv run visionagent audit --app PKG [--conditions default,dark_mode,font_huge,rtl] \
+    [--rules rules.json] [--project ID] [--judge-model ID|''] [--max-actions N]  # autonomous audit -> audits/<id>/audit.html
 
 uv run visionagent-web            # web UI backend, http://127.0.0.1:8000
 cd web/frontend && npm run dev    # web UI frontend dev server, http://localhost:5173 (proxies /api)
@@ -256,6 +268,55 @@ live run view (`LiveScreen` + `Timeline`, both event-stream-driven via
 Styling follows the Linear design tokens in `index.css` (`--canvas`,
 `--surface-1..4`, `--accent` as the sole chromatic color) rather than a
 component library — there isn't one in `package.json` by design.
+
+## Audit pipeline
+
+`src/visionagent/audit/` is platform-agnostic (only `core.device.DeviceDriver`
++ `core.diagnostics.DeviceDiagnostics`, never `drivers/*`). Module map is in
+`audit/__init__.py`; the data contract is `audit/models.py` (`audit.json` is
+a dump of `AuditReport`). The design splits *exploring* from *judging*
+because they pull opposite ways -- navigation must be fast and cheap,
+judgement slow and thorough:
+
+- **Explorer** (`explorer.py`) is a deterministic depth-first crawler -- no
+  model call in the common path. Screens are de-duplicated by
+  `appmap.screen_fingerprint()` (layout signature + toolbar/selected-tab
+  text, so "same template, different data" collapses); frontier elements are
+  tracked by `appmap.element_key()` across visits. It relaunches + replays
+  `AppMapBuilder.path_to()` when BACK gets stuck. `navigator.py`'s
+  `LLMNavigator` is consulted only for forms (sign-in) or when stuck.
+  Two avoid lists in `AuditConfig`: `avoid_labels` (nobody taps -- log
+  out/delete/pay...) and `crawl_avoid_labels` (crawler skips, navigator may
+  tap while completing a form -- "Send OTP", "Submit").
+- **Settling** (`transition.py`) polls screenshots, not `uiautomator dump`
+  (the old ~6s/action cost), ignoring the status-bar strip, and keeps the
+  frames as the transition's burst for animation review. One hierarchy dump
+  per action, after settling.
+- **Judge** (`judge.py`) consumes the explorer's callbacks as asyncio tasks
+  (bounded by a semaphore) so judging never blocks exploring. Deterministic
+  checks live in `checks.py` (`BUILTIN_RULES` = `BASE-*`; team rules are
+  `DesignRule`s on `Project.design_rules` or `--rules`, same id overrides);
+  `learn.py` infers conventions (LRN-*) from DEFAULT-condition screens and
+  flags outliers; model review/animation/consistency go through
+  `llm/vision.py`'s one-shot `VisionModel.generate_json()` (not the
+  tool-calling transports). Every finding cites a rule id, an annotated
+  screenshot (`annotate.py`), and repro steps. **All bboxes are in UI-tree
+  coordinates**; images are resampled into tree space for checks and boxes
+  scaled back for drawing -- don't mix image-pixel and tree coordinates.
+- **Orchestrator** (`orchestrator.py`'s `run_audit`) runs the condition
+  matrix: `apply_condition` -> cold start -> explore -> `restore_conditions`
+  in `finally` (always, even on Ctrl-C, which still writes a partial
+  report). `redact_report` scrubs credential values from the whole report
+  before it's written.
+- **Device side**: `AndroidDriver` implements `DeviceDiagnostics`; every
+  condition maps to fixed values in internal tables keyed by
+  `DeviceCondition` -- callers can't pass raw settings. `drain_crashes` never
+  clears log buffers (first call only records a baseline).
+- `reporting/audit_report.py` writes `audit.json` + a self-contained
+  `audit.html`. CLI exit code 1 = a CRITICAL finding (CI gate), 2 = setup error.
+- `tests/unit/test_audit_e2e.py` wires the real explorer/judge/checks/report
+  together against a fake app + scripted vision model; the per-module tests
+  fake their neighbours.
 
 ## Conventions specific to this repo
 

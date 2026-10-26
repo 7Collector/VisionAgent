@@ -165,3 +165,44 @@ def prepare_android_run(
     )
 
     return PreparedRun(session=session, driver=driver, serial=serial)
+
+
+class MissingAppError(RuntimeError):
+    pass
+
+
+@dataclass
+class PreparedAudit:
+    driver: AndroidDriver
+    serial: str
+    package: str
+
+
+def prepare_android_audit(
+    settings: Settings,
+    device: str | None,
+    app_package: str | None,
+    project: Project | None = None,
+) -> PreparedAudit:
+    """Device + driver setup for `visionagent audit`. Unlike
+    prepare_android_run there's no LLM client to build (the audit constructs
+    its own vision models) and no pre-launch (the orchestrator measures a cold
+    start per condition) -- but an app is mandatory: an audit without a
+    target package has nothing to explore."""
+    package = app_package or (project.app_package if project else None)
+    if not package:
+        raise MissingAppError("No app to audit -- pass --app (or use a project with an app package set).")
+
+    serial = discover_device(settings.adb_path, device or (project.device_serial if project else None))
+
+    allowed = settings.allowed_packages_list
+    if allowed and package not in allowed:
+        allowed = [*allowed, package]
+
+    adb = AdbClient(
+        serial=serial,
+        adb_path=settings.adb_path,
+        allowed_packages=allowed or None,
+        timeout_s=settings.action_timeout_s,
+    )
+    return PreparedAudit(driver=AndroidDriver(adb), serial=serial, package=package)

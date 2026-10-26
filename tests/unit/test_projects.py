@@ -287,3 +287,32 @@ class TestRenderBrief:
         record = RunRecord(run_id="run-1", started_at=0.0, verdict=Verdict.PASS, summary="ok")
         project = store.append_run_record(project.id, workflow_id, record)
         assert "CARRIED-OVER PLAN" not in render_brief(project, project.workflows[0])
+
+
+class TestAuditFields:
+    def test_project_json_without_audit_fields_still_loads(self, tmp_path: Path) -> None:
+        projects_dir = tmp_path / "projects"
+        projects_dir.mkdir()
+        old = {
+            "id": "old1",
+            "name": "Shop",
+            "app_package": "com.shop",
+            "credentials": [],
+            "created_at": 1.0,
+            "updated_at": 1.0,
+            "workflows": [],
+        }
+        (projects_dir / "old1.json").write_text(json.dumps(old))
+        project = ProjectStore(projects_dir).get("old1")
+        assert project.design_rules == []
+        assert project.avoid_labels == []
+
+    def test_design_rules_and_avoid_labels_round_trip(self, store: ProjectStore) -> None:
+        from visionagent.audit.models import CheckKind, DesignRule
+
+        project = store.create(name="Shop", workflow_goal="g")
+        rule = DesignRule(id="DS-BTN-01", title="Buttons 48dp", check=CheckKind.BUTTON_SIZE, params={"min_height_dp": 48})
+        store.update(project.id, design_rules=[rule], avoid_labels=["Close account"])
+        loaded = store.get(project.id)
+        assert loaded.design_rules == [rule]
+        assert loaded.avoid_labels == ["Close account"]

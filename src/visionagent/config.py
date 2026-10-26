@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VISIONAGENT_", env_file=".env", extra="ignore")
 
-    model: str = "gemini-3.7-flash"
+    model: str = "gpt-6-luna"
     adb_path: str = "adb"
     max_turns: int = 120
     turn_timeout_s: int = 1800
@@ -16,6 +16,13 @@ class Settings(BaseSettings):
     max_text_length: int = 500
     runs_dir: str = "runs"
     projects_dir: str = "projects"
+    audits_dir: str = "audits"
+
+    # Audit (`visionagent audit`) models. Set to "" to disable that model: no judge
+    # model => deterministic + learned checks only; no navigator model => the
+    # explorer never asks an LLM for help with forms or getting unstuck.
+    judge_model: str = "gpt-6-luna"
+    navigator_model: str = "gpt-6-luna"
 
     # Comma-separated package allowlist. Empty means "any package the device reports"
     # is a valid launch/stop target -- still subject to package-name syntax validation.
@@ -35,6 +42,7 @@ class GeminiSettings(BaseSettings):
 
 # Available models for the web UI model picker
 AVAILABLE_MODELS = [
+    {"id": "gpt-6-luna", "provider": "openai"},
     {"id": "gemini-3.7-flash", "provider": "gemini"},
     {"id": "gemini-3.1-flash-live-preview", "provider": "gemini"},
     {"id": "gemini-robotics-er-2-streaming-preview", "provider": "gemini"},

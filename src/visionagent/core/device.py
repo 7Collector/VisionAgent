@@ -23,7 +23,8 @@ class DeviceDriver(ABC):
 
     @abstractmethod
     def screenshot(self) -> bytes:
-        """Returns JPEG bytes of the current screen."""
+        """Returns encoded image bytes of the current screen (PNG on Android;
+        consumers decode with PIL rather than assuming a format)."""
 
     @abstractmethod
     def tap(self, x: int, y: int) -> ActionResult: ...
