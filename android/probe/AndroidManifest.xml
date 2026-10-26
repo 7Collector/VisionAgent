@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  VisionAgent probe: a headless instrumentation (no activities, no launcher
+  icon) that serves the UI hierarchy and screenshots over a token-protected
+  local socket while an audit runs. See ProbeInstrumentation.java.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ai.visionagent.probe"
+    android:versionCode="1"
+    android:versionName="1">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+
+    <application android:label="VisionAgent probe" android:hasCode="true" />
+
+    <instrumentation
+        android:name=".ProbeInstrumentation"
+        android:targetPackage="ai.visionagent.probe"
+        android:label="VisionAgent probe" />
+</manifest>

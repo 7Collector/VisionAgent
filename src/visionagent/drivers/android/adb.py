@@ -5,6 +5,13 @@ import subprocess
 from collections.abc import Callable
 from enum import Enum
 
+from visionagent.drivers.android.probe import (
+    PROBE_APK,
+    PROBE_COMPONENT,
+    PROBE_PACKAGE,
+    PROBE_SOCKET,
+)
+
 # argv-based subprocess calls only. No shell=True, no string-interpolated commands,
 # anywhere in this file. This is the only place that talks to `adb`; every public
 # method is a named, validated operation -- there is no pass-through "run this
@@ -13,6 +20,9 @@ from enum import Enum
 _PACKAGE_RE = re.compile(r"^[a-zA-Z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 
 Runner = Callable[[list[str]], "subprocess.CompletedProcess[bytes]"]
+# Starts a long-running adb process (only ever the probe's `am instrument`);
+# returns a handle with poll()/terminate()/wait() like subprocess.Popen.
+Spawner = Callable[[list[str]], "subprocess.Popen[bytes]"]
 
 
 class AdbError(RuntimeError):
@@ -52,15 +62,23 @@ class AdbClient:
         allowed_packages: list[str] | None = None,
         timeout_s: int = 30,
         runner: Runner | None = None,
+        spawner: Spawner | None = None,
     ) -> None:
         self.serial = serial
         self.adb_path = adb_path
         self.allowed_packages = set(allowed_packages) if allowed_packages else None
         self.timeout_s = timeout_s
         self._runner: Runner = runner or self._default_runner
+        self._spawner: Spawner = spawner or self._default_spawner
 
     def _default_runner(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(args, capture_output=True, timeout=self.timeout_s, shell=False, check=False)
+
+    @staticmethod
+    def _default_spawner(args: list[str]) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False
+        )
 
     def _run(self, *adb_args: str) -> bytes:
         args = [self.adb_path, "-s", self.serial, *adb_args]
@@ -414,6 +432,54 @@ class AdbClient:
             raise AdbError(f"invalid trim-memory level: {level!r}")
         self._run("shell", "am", "send-trim-memory", package, level)
 
+    # -- on-device probe (see drivers/android/probe.py) ------------------------
+    #
+    # Every argument here is a module constant except the token (strict hex)
+    # and the forwarded port (an int this client parsed itself). The APK path
+    # is the one bundled with this package -- callers can't install anything
+    # else through this class.
+
+    def probe_version_code(self) -> int | None:
+        """Installed probe versionCode, or None if it isn't installed."""
+        out = self._shell_text("pm", "list", "packages", "--show-versioncode", PROBE_PACKAGE)
+        for line in out.splitlines():
+            match = re.match(r"^package:(\S+)\s+versionCode:(\d+)", line.strip())
+            if match and match.group(1) == PROBE_PACKAGE:
+                return int(match.group(2))
+        return None
+
+    def install_probe(self) -> None:
+        if not PROBE_APK.is_file():
+            raise AdbError(f"probe APK missing: {PROBE_APK} (run android/probe/build.sh)")
+        out = self._run("install", "-r", "-t", str(PROBE_APK)).decode("utf-8", errors="replace")
+        if "Success" not in out:
+            raise AdbError(f"probe install failed: {' '.join(out.split())[:300]}")
+
+    def start_probe(self, token: str) -> subprocess.Popen[bytes]:
+        """Spawns `am instrument -w` for the probe; it runs until the returned
+        process is terminated or the probe is force-stopped."""
+        if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
+            raise AdbError("probe token must be 32-64 lowercase hex chars")
+        return self._spawner(
+            [self.adb_path, "-s", self.serial, "shell", "am", "instrument", "-w", "-e", "token", token, PROBE_COMPONENT]
+        )
+
+    def forward_probe(self) -> int:
+        """`adb forward tcp:0 localabstract:<probe socket>`; returns the host port adb picked."""
+        out = self._run("forward", "tcp:0", f"localabstract:{PROBE_SOCKET}").decode("utf-8", errors="replace")
+        match = re.search(r"(\d+)", out)
+        if not match:
+            raise AdbError(f"could not parse `adb forward` output: {out!r}")
+        return int(match.group(1))
+
+    def remove_forward(self, port: int) -> None:
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise AdbError(f"invalid port: {port!r}")
+        self._run("forward", "--remove", f"tcp:{port}")
+
+    def stop_probe(self) -> None:
+        self._run("shell", "am", "force-stop", PROBE_PACKAGE)
+
 
 # -- diagnostics validation tables --------------------------------------------
 
@@ -458,3 +524,4 @@ _TRIM_LEVELS = frozenset(
 _MIN_DISPLAY_PX, _MAX_DISPLAY_PX = 240, 8192
 _MIN_DPI, _MAX_DPI = 72, 1000
 _LOGCAT_TAIL = 2000
+_TOKEN_RE = re.compile(r"^[0-9a-f]{32,64}$")

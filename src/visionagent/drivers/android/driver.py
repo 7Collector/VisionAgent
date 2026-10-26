@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from visionagent.core.device import DeviceDriver
+from lxml import etree
+
+from visionagent.core.device import DeviceDriver, SettledCapture
 from visionagent.core.diagnostics import (
     ConditionUnsupported,
     CrashEvent,
@@ -27,6 +31,13 @@ from visionagent.drivers.android.adb import (
     is_valid_package_name,
 )
 from visionagent.drivers.android.hierarchy import parse_hierarchy
+from visionagent.drivers.android.probe import (
+    PROBE_VERSION_CODE,
+    Connect,
+    ProbeClient,
+    ProbeError,
+    tcp_connect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -292,11 +303,23 @@ def _latest_timestamp(*outputs: str) -> float:
     return max((ln.timestamp for out in outputs for ln in _parse_logcat(out)), default=0.0)
 
 
+def _parse_probe_xml(xml: str) -> UiTree:
+    try:
+        return parse_hierarchy(xml)
+    except etree.LxmlError as e:
+        raise ProbeError(f"unparseable hierarchy: {e}") from e
+
+
 class AndroidDriver(DeviceDriver, DeviceDiagnostics):
     platform = "android"
 
-    def __init__(self, adb: AdbClient) -> None:
+    def __init__(self, adb: AdbClient, *, probe_connect: Callable[[int], Connect] = tcp_connect) -> None:
         self._adb = adb
+        # On-device probe (see start_probe); None = uiautomator/screencap path.
+        self._probe: ProbeClient | None = None
+        self._probe_process: subprocess.Popen[bytes] | None = None
+        self._probe_port: int | None = None
+        self._probe_connect = probe_connect
         self._screen_size: tuple[int, int] | None = None
         # Sticky: set once a dump fails with "could not get idle state" (see ui_tree).
         self._freeze_animators_for_dump = False
@@ -321,7 +344,94 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
             screen_height=height,
         )
 
+    # -- on-device probe -----------------------------------------------------
+
+    @property
+    def probe_active(self) -> bool:
+        return self._probe is not None
+
+    def start_probe(self, *, timeout_s: float = 10.0, sleep: Callable[[float], None] = time.sleep) -> bool:
+        """Installs (if needed) and starts the on-device probe, then routes
+        ui_tree/screenshot/capture_settled through it. Returns False -- and
+        leaves the uiautomator/screencap path in place -- if anything fails.
+        Always pair with stop_probe(): while the probe runs it holds the
+        device's single UiAutomation connection, which `uiautomator dump`
+        also needs."""
+        if self._probe is not None:
+            return True
+        try:
+            # A probe left behind by a killed run would block both a new
+            # probe's socket and uiautomator.
+            self._adb.stop_probe()
+            if self._adb.probe_version_code() != PROBE_VERSION_CODE:
+                logger.info("installing VisionAgent probe")
+                self._adb.install_probe()
+            token = secrets.token_hex(16)
+            self._probe_process = self._adb.start_probe(token)
+            self._probe_port = self._adb.forward_probe()
+            client = ProbeClient(self._probe_connect(self._probe_port), token)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    client.ping()
+                    break
+                except ProbeError:
+                    if time.monotonic() >= deadline or (
+                        self._probe_process is not None and self._probe_process.poll() is not None
+                    ):
+                        raise
+                    sleep(0.2)
+        except (AdbError, ProbeError, OSError) as e:
+            logger.warning("probe unavailable, using uiautomator/screencap: %s", e)
+            self.stop_probe()
+            return False
+        self._probe = client
+        logger.info("probe connected on tcp:%s", self._probe_port)
+        return True
+
+    def stop_probe(self) -> None:
+        """Never raises; safe to call repeatedly."""
+        client, self._probe = self._probe, None
+        if client is not None:
+            try:
+                client.quit()
+            except ProbeError:
+                pass
+        if self._probe_process is not None:
+            try:
+                self._probe_process.terminate()
+                self._probe_process.wait(timeout=5)
+            except Exception:  # best effort; the force-stop below covers it
+                logger.debug("probe process didn't exit cleanly", exc_info=True)
+            self._probe_process = None
+        if self._probe_port is not None:
+            try:
+                self._adb.remove_forward(self._probe_port)
+            except AdbError:
+                logger.debug("failed to remove probe forward", exc_info=True)
+            self._probe_port = None
+        try:
+            self._adb.stop_probe()
+        except AdbError:
+            logger.debug("failed to force-stop probe", exc_info=True)
+
+    def _probe_failed(self, error: ProbeError) -> None:
+        # Stop it outright rather than retrying: a half-alive probe would
+        # still hold the UiAutomation connection the fallback dump needs.
+        logger.warning("probe failed, falling back to uiautomator/screencap: %s", error)
+        self.stop_probe()
+
+    # -- state ------------------------------------------------------------------
+
     def ui_tree(self) -> UiTree:
+        if self._probe is not None:
+            try:
+                return _parse_probe_xml(self._probe.hierarchy())
+            except ProbeError as e:
+                self._probe_failed(e)
+        return self._ui_tree_uiautomator()
+
+    def _ui_tree_uiautomator(self) -> UiTree:
         """uiautomator only dumps once the UI is idle, so a screen with a
         never-ending animation (weather backdrops, Lottie loops, video)
         fails after ~10s. Recovery: freeze animator timing just for the dump
@@ -347,9 +457,41 @@ class AndroidDriver(DeviceDriver, DeviceDiagnostics):
                 logger.exception("failed to restore animator_duration_scale=%s", restore)
 
     def screenshot(self) -> bytes:
-        """Encoded image bytes of the current screen -- PNG on Android
-        (straight from `screencap -p`, not re-encoded)."""
+        """Encoded image bytes of the current screen: a full-resolution JPEG
+        from the probe when it's running, else PNG straight from
+        `screencap -p`."""
+        if self._probe is not None:
+            try:
+                return self._probe.screenshot(quality=90).image
+            except ProbeError as e:
+                self._probe_failed(e)
         return self._adb.screencap()
+
+    def capture_settled(
+        self, *, max_wait_s: float, stable_ms: int, diff_threshold: float, max_frames: int
+    ) -> SettledCapture | None:
+        if self._probe is None:
+            return None
+        try:
+            settled = self._probe.settle(
+                max_ms=int(max_wait_s * 1000),
+                stable_ms=stable_ms,
+                threshold=diff_threshold,
+                max_frames=max_frames,
+            )
+            tree = _parse_probe_xml(settled.hierarchy_xml or "")
+        except ProbeError as e:
+            self._probe_failed(e)
+            return None
+        return SettledCapture(
+            frames=settled.frames,
+            frame_times_ms=settled.frame_times_ms,
+            settled_image=settled.settled_image,
+            settle_ms=settled.settle_ms,
+            timed_out=settled.timed_out,
+            tree=tree,
+            captured=settled.captured,
+        )
 
     def tap(self, x: int, y: int) -> ActionResult:
         width, height = self._size()

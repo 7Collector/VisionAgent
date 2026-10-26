@@ -147,6 +147,11 @@ def audit(
         help="Let the crawler tap switches, checkboxes and picker options (changes the app's saved "
         "settings). Only on test devices/accounts.",
     ),
+    no_probe: bool = typer.Option(
+        False,
+        "--no-probe",
+        help="Don't install/start the on-device probe; use uiautomator dump + screencap (much slower).",
+    ),
 ) -> None:
     """Autonomously explore an app and audit it: design-rule checks, learned
     conventions, optional model review, performance and crashes.
@@ -272,6 +277,11 @@ def audit(
         f"Auditing {prepared.package} on {prepared.serial} "
         f"[conditions: {', '.join(c.value for c in condition_list)}]"
     )
+    if not no_probe:
+        if prepared.driver.start_probe():
+            typer.echo("On-device probe running (fast hierarchy + frame capture).")
+        else:
+            typer.secho("On-device probe unavailable; falling back to uiautomator + screencap.", fg=typer.colors.YELLOW)
     try:
         report = asyncio.run(_go())
     except KeyboardInterrupt:
@@ -281,6 +291,8 @@ def audit(
             raise typer.Exit(130) from None
         typer.secho("Interrupted -- partial report written.", fg=typer.colors.YELLOW)
         report = AuditReport.model_validate_json(partial.read_text())
+    finally:
+        prepared.driver.stop_probe()
 
     counts = {s: 0 for s in ("critical", "high", "medium", "low")}
     for f in report.findings:

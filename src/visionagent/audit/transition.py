@@ -34,6 +34,7 @@ class TransitionCapture:
     settle_ms: int
     tree: UiTree  # one ui_tree() call after settling
     timed_out: bool  # never stopped changing within max_wait_s
+    captured: int = 0  # frames captured before thinning (0 = same as len(frames))
 
 
 def thumbnail(image_bytes: bytes) -> Image.Image | None:
@@ -88,14 +89,35 @@ def capture_transition(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     poll_interval_s: float = 0.05,
+    stable_ms: int = 300,
 ) -> TransitionCapture:
     """Runs `act`, then screenshots until `stable_frames` consecutive frame
     diffs are <= diff_threshold (or max_wait_s passes), then reads the
     hierarchy once. If `act` fails, returns a single-frame capture of the
     current screen. Screencap latency mostly paces the loop; poll_interval_s
     is a small extra pause so a very fast driver doesn't declare "settled"
-    before a delayed animation has even started."""
+    before a delayed animation has even started.
+
+    If the driver has an on-device settle loop (DeviceDriver.capture_settled,
+    e.g. the Android probe), that runs instead: same comparison, but frames
+    are captured at device speed and there's no per-frame round trip, so
+    "stable" is a duration (`stable_ms`) rather than a frame count."""
     result = act()
+    if result.ok:
+        fast = driver.capture_settled(
+            max_wait_s=max_wait_s, stable_ms=stable_ms, diff_threshold=diff_threshold, max_frames=max_frames
+        )
+        if fast is not None:
+            return TransitionCapture(
+                result=result,
+                frames=fast.frames,
+                frame_times_ms=fast.frame_times_ms,
+                settled_image=fast.settled_image,
+                settle_ms=fast.settle_ms,
+                tree=fast.tree,
+                timed_out=fast.timed_out,
+                captured=fast.captured,
+            )
     start = clock()
     if not result.ok:
         image = driver.screenshot()
@@ -147,6 +169,7 @@ def capture_transition(
         settle_ms=last_change_ms,
         tree=driver.ui_tree(),
         timed_out=timed_out,
+        captured=len(frames),
     )
 
 

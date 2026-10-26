@@ -45,6 +45,7 @@ uv run visionagent devices                                     # list attached a
 uv run visionagent run "<goal>" [--device SERIAL] [--app PKG]  # goal-driven run
 uv run visionagent audit --app PKG [--conditions default,dark_mode,font_huge,rtl] \
     [--rules rules.json] [--project ID] [--judge-model ID|''] [--max-actions N]  # autonomous audit -> audits/<id>/audit.html
+android/probe/build.sh            # rebuild the on-device probe APK (needs ~/Android/Sdk; output is checked in)
 
 uv run visionagent-web            # web UI backend, http://127.0.0.1:8000
 cd web/frontend && npm run dev    # web UI frontend dev server, http://localhost:5173 (proxies /api)
@@ -291,7 +292,24 @@ judgement slow and thorough:
 - **Settling** (`transition.py`) polls screenshots, not `uiautomator dump`
   (the old ~6s/action cost), ignoring the status-bar strip, and keeps the
   frames as the transition's burst for animation review. One hierarchy dump
-  per action, after settling.
+  per action, after settling. If the driver implements
+  `DeviceDriver.capture_settled()` (the Android probe does), the whole loop
+  runs on the device instead -- "stable" is then `stable_ms`, not a frame count.
+- **On-device probe** (`android/probe/` → bundled
+  `drivers/android/assets/visionagent-probe.apk`; host side
+  `drivers/android/probe.py`): an instrumentation APK holding one long-lived
+  `UiAutomation`, serving `ping`/`hierarchy`/`screenshot`/`settle` over a
+  token-protected abstract socket reached through `adb forward`. Measured on
+  a real tablet: hierarchy ~2.5s → ~0.06s, screenshot ~0.85s+ (PNG) → ~0.11s
+  (JPEG), settle bursts at ~13fps. `cli audit` starts it (`--no-probe` to
+  skip) and stops it in `finally`. While it runs it owns the device's single
+  UiAutomation connection, so `uiautomator dump` can't run alongside it --
+  `AndroidDriver` therefore *stops* the probe on any probe error before
+  falling back, and `start_probe()` force-stops leftovers first. Its command
+  set is closed and read-only (no shell, no input, no files); keep it that
+  way. Bump `versionCode` in the manifest **and** `PROBE_VERSION_CODE` when
+  changing it, so existing installs get replaced. Xiaomi/HyperOS needs
+  Developer options → "Install via USB" for the install.
 - **Judge** (`judge.py`) consumes the explorer's callbacks as asyncio tasks
   (bounded by a semaphore) so judging never blocks exploring. Deterministic
   checks live in `checks.py` (`BUILTIN_RULES` = `BASE-*`; team rules are

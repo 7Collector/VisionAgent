@@ -1,8 +1,23 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from visionagent.core.models import ActionResult, DeviceInfo, NavKey, ScrollDirection, UiTree
+
+
+@dataclass
+class SettledCapture:
+    """What a driver's on-device settle loop returns (see
+    DeviceDriver.capture_settled)."""
+
+    frames: list[bytes]  # encoded frames during the transition, in order, already thinned
+    frame_times_ms: list[int]  # ms since capture started
+    settled_image: bytes  # full-resolution final frame
+    settle_ms: int  # time of the last visible change
+    timed_out: bool  # never stopped changing within max_wait_s
+    tree: UiTree  # hierarchy read right after settling
+    captured: int  # frames captured before thinning
 
 
 class DeviceDriver(ABC):
@@ -67,3 +82,14 @@ class DeviceDriver(ABC):
                 return current
             previous = current
         return previous
+
+    def capture_settled(
+        self, *, max_wait_s: float, stable_ms: int, diff_threshold: float, max_frames: int
+    ) -> SettledCapture | None:
+        """Optional fast path for audit/transition.py: capture frames on the
+        device until the screen stops changing, then read the hierarchy, in
+        one round trip. Return None when unavailable and the caller falls
+        back to polling screenshot() itself. Same comparison contract as
+        transition.thumbnail/frame_diff: grayscale 64px-wide thumbnail,
+        status-bar strip cropped, mean abs diff / 255 vs diff_threshold."""
+        return None
