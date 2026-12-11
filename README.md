@@ -1,91 +1,87 @@
 # VisionAgent
 
-An autonomous UI-testing agent for native apps. It drives a real device
-through a live vision model (Gemini Live API): each turn the model sees a
-screenshot plus a compacted UI hierarchy, and acts through tool calls (tap,
-type, scroll, launch/stop an app, ...) until it reports a pass/fail/inconclusive
-verdict for a free-form natural-language goal.
+An autonomous UI-testing agent for native Android apps. Give it a goal in plain
+words and it uses the app on a real device until it can say whether the goal
+passed or failed. Or point it at an app with no goal, and it explores every
+screen it can reach and reports what's wrong.
 
-Android is implemented first. The device layer is behind an interface
-(`DeviceDriver`) so iOS can be added later without touching the agent loop --
-see `src/visionagent/drivers/ios/README.md`.
+- **Goal-driven runs.** Each turn, a vision model sees a live screenshot and a
+  compact description of the screen, then taps, types or scrolls. It ends with a
+  pass, fail or inconclusive verdict and a step-by-step report.
+- **Audits.** A crawler maps the app without a model in the loop, while a
+  separate judge checks every screen for layout, contrast, animation,
+  consistency, speed and crash problems. It repeats this in dark mode, large
+  text, right-to-left and other conditions.
+- **Web UI.** Start a run in the browser, watch the device screen live, and read
+  findings as they arrive.
 
-## Requirements
+## How it works
 
-- Python >= 3.12, [uv](https://github.com/astral-sh/uv)
-- `adb` on PATH, with exactly one device/emulator attached (or pass `--device`)
-- A Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey)
+```
+CLI ─┐
+     ├─> runner ─> agent session ─> tools ─> device driver ─> Android (adb)
+Web ─┘                  │
+                        └─> model: Gemini Live, Gemini or OpenAI
+```
 
-## Setup
+Three decisions shape the code:
+
+1. **The model never gets a shell.** It can only call a fixed set of checked
+   operations. Package names are validated against the device and an optional
+   allowlist, taps are clamped to the screen, and keys come from a closed list.
+   [`adb.py`](src/visionagent/drivers/android/adb.py) is the only file that
+   talks to `adb`, and
+   [its tests](tests/unit/test_adb.py) show what it refuses.
+2. **The agent doesn't know it's on Android.** Everything above the
+   `DeviceDriver` interface is platform-independent, so a new kind of device
+   plugs in without touching the agent loop.
+3. **Exploring and judging are separate.** Exploring has to be fast and cheap;
+   judging has to be slow and careful. Splitting them lets both be good.
+
+A small helper app on the device
+([source](android/probe/src/ai/visionagent/probe/ProbeInstrumentation.java))
+reads the screen far faster than the stock tool: about 0.06 s instead of 2.5 s,
+measured on a tablet.
+
+[ARCHITECTURE.md](ARCHITECTURE.md) covers the design in depth.
+
+## Try it
+
+You need Python 3.12+, [uv](https://github.com/astral-sh/uv), `adb`, an Android
+device or emulator, and a [Gemini](https://aistudio.google.com/apikey) or
+[OpenAI](https://platform.openai.com/api-keys) API key.
 
 ```bash
 uv sync
-cp .env.example .env   # then fill in GEMINI_API_KEY
+cp .env.example .env        # add your API key
 ```
 
-## Usage
+The default model is an OpenAI one. To use Gemini Live, set
+`VISIONAGENT_MODEL=gemini-3.1-flash-live-preview` in `.env`.
 
 ```bash
-uv run visionagent devices                                    # list attached adb devices
-uv run visionagent run "sign in and check the profile screen" --app com.example.app
+uv run visionagent devices                                        # list devices
+uv run visionagent run "sign in and check the profile" --app com.example.app
+uv run visionagent audit --app com.example.app
 ```
 
-`--device` picks a specific adb serial if more than one is attached.
-`--app` launches that package before testing begins (the model can also
-`launch_app`/`stop_app`/`restart_app` itself mid-run).
+Each run writes its report to `runs/`, and each audit to `audits/`.
 
-Every run writes `runs/<run_id>/run.json` (the machine-readable trace: every
-tool call, result, and UI-hierarchy digest) and `runs/<run_id>/report.html` (a
-self-contained screenshot timeline for human review).
-
-## Web UI
-
-A live control surface: start a run from the browser, watch the device
-screen mirror continuously, and watch tool calls/model commentary/findings
-stream in as they happen.
+For the web UI:
 
 ```bash
-uv run visionagent-web        # backend on http://127.0.0.1:8000
-
-cd web/frontend
-npm install                   # first time only
-npm run dev                   # frontend dev server on http://localhost:5173, proxies /api to :8000
+(cd web/frontend && npm install && npm run build)
+uv run visionagent-web      # then open http://127.0.0.1:8000
 ```
 
-Open `http://localhost:5173`. Pick a device, enter a goal (and optionally an
-app package), and start the run. The device mirror polls `adb screencap` at
-~8-10fps (not true scrcpy streaming -- see "Video pipeline" below); the
-timeline streams live via a per-run WebSocket. Finished runs land in the
-sidebar with a link to the same `report.html` the CLI produces.
-
-For a one-process production-style deploy: `cd web/frontend && npm run build`,
-then `uv run visionagent-web` serves the built assets directly (no separate
-dev server/proxy needed).
-
-**Video pipeline:** true scrcpy→browser streaming needs `sudo modprobe
-v4l2loopback` plus an ffmpeg transcode process per run. The web UI instead
-polls `adb screencap` on a timer (`web/video.py`) -- no extra system
-dependencies, and plenty smooth for watching UI (not fast-motion)
-interactions live.
-
-## Safety model
-
-The model never gets shell access. `drivers/android/adb.py` is the only place
-that shells out to `adb`, and it exposes a fixed set of named, validated
-operations only -- package names are regex- and allowlist-checked, coordinates
-are clamped to the real screen bounds, and navigation keys come from a closed
-enum. See that file's tests (`tests/unit/test_adb.py`) for the exact injection
-cases it's expected to reject.
-
-Set `VISIONAGENT_ALLOWED_PACKAGES` (comma-separated) to restrict which
-packages the agent may launch/stop/restart; `--app` is added to that list
-automatically for the run.
-
-## Development
+## Tests
 
 ```bash
-uv run pytest              # offline unit tests -- no device or API key needed
+uv run pytest               # 562 tests, no device or API key needed
 uv run ruff check .
 ```
 
-See `ARCHITECTURE.md` for architecture notes.
+## Built with
+
+Python, FastAPI, the Gemini Live API, `adb`, Java (device helper), React and
+TypeScript.

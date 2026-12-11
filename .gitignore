@@ -7,3 +7,5 @@ __pycache__/
 runs/
 projects/
 audits/
+node_modules/
+dist/

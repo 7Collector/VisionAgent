@@ -1,6 +1,4 @@
-// Umbra design system primitives, ported from the design-system handoff
-// bundle (see Umbra Design System/readme.md) into typed local components --
-// the bundle ships as window globals, not an importable package.
+// Umbra design system primitives, as typed local components.
 export { Avatar } from "./components/Avatar";
 export type { AvatarProps } from "./components/Avatar";
 export { Badge } from "./components/Badge";

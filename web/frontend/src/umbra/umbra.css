@@ -1,4 +1,4 @@
-/* Umbra design system -- ported from the design-system handoff bundle.
+/* Umbra design system.
    Consumers import this one file; see ./tokens for the individual layers
    and ./components.css for the class layer the .tsx primitives render
    against (.u-btn, .u-card, ...). */

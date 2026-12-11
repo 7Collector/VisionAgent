@@ -1,8 +1,5 @@
-/* Umbra tokens + component class layer -- see ./umbra/umbra.css and the
-   design-system handoff at "Umbra Design System/readme.md". Everything
-   below this import is page-shell concerns Umbra's own base.css doesn't
-   own (it ships as a standalone bundle, not a framework with app-root
-   assumptions). */
+/* Umbra tokens + component class layer -- see ./umbra/umbra.css. Everything
+   below this import is page-shell concerns Umbra's own base.css doesn't own. */
 @import "./umbra/umbra.css";
 
 html,
